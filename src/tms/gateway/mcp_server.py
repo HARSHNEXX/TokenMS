@@ -1,0 +1,743 @@
+"""
+TMS MCP Gateway and Public Interface
+Implements the 8 standardized MCP tools for developer tools and coding assistants:
+1. resolve_task_context
+2. query
+3. batch
+4. edit
+5. validate
+6. record_outcome
+7. reconcile_knowledge
+8. get_status
+"""
+
+import json
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional
+from mcp.server.mcpserver import MCPServer
+
+from tms import __version__
+from tms.analyzer.incremental import IncrementalIndexManager
+from tms.config import TMSConfig
+from tms.context.resolver import TaskContextResolver
+from tms.editing.patcher import SafeSymbolPatcher
+from tms.learning.bypass import FiveStrikeBypassManager
+from tms.learning.dynamic_graph import DynamicRelationshipManager
+from tms.learning.failure_recovery import FailureRecoveryEngine
+from tms.learning.feedback_logger import RetrievalFeedbackLogger
+from tms.learning.optimizer import SelfOptimizer
+from tms.learning.reranker import LearnedReranker
+from tms.memory.failures import ProceduralMemoryManager
+from tms.memory.promotion import MemoryPromotionEngine
+from tms.models import CuratedRecord
+from tms.runtime.cache import ContextResolutionCache
+from tms.runtime.health import RuntimeHealthMonitor
+from tms.runtime.reconciliation import ReconciliationCoordinator
+from tms.storage.database import DatabaseManager
+from tms.storage.ledger import CuratedLedgerManager
+from tms.storage.writer import WriterQueue
+from tms.validation.output_parser import TerminalOutputCompressor
+
+
+class TMSGatewayService:
+    """Core runtime engine backing the public MCP tools and CLI operations."""
+
+    def __init__(self, repo_root: Optional[Path] = None):
+        self.config = TMSConfig(repo_root=repo_root or Path.cwd())
+        self.db_manager = DatabaseManager(self.config)
+        self.db_manager.initialize_schema()
+
+        self.writer_queue = WriterQueue(self.db_manager)
+        self.ledger_manager = CuratedLedgerManager(self.config, self.writer_queue)
+        self.index_manager = IncrementalIndexManager(self.config, self.writer_queue)
+        self.resolver = TaskContextResolver(self.config, self.db_manager)
+        self.patcher = SafeSymbolPatcher(self.config)
+        self.memory_manager = ProceduralMemoryManager(self.config, self.writer_queue)
+        self.output_compressor = TerminalOutputCompressor()
+
+        # Phase 6-8 integrations
+        self.cache = ContextResolutionCache()
+        self.health_monitor = RuntimeHealthMonitor(self.config, self.db_manager)
+        self.promotion_engine = MemoryPromotionEngine(self.config, self.writer_queue, self.ledger_manager)
+        self.reconciliation_coordinator = ReconciliationCoordinator(
+            self.config, self.db_manager, self.ledger_manager, self.index_manager, self.cache
+        )
+
+        # Self-improving retrieval learning subsystem (v0.6.0a & v0.7.0a & v0.8.0a)
+        self.feedback_logger = self.resolver.feedback_logger
+        self.reranker = self.resolver.reranker
+        self.recovery_engine = self.resolver.recovery_engine
+        self.optimizer = self.resolver.optimizer
+        self.dynamic_graph = self.resolver.dynamic_graph
+        self.semantic_identity_manager = self.resolver.semantic_identity_manager
+        self.bypass_manager = self.resolver.bypass_manager
+
+    def resolve_task_context(
+        self,
+        task_query: str,
+        token_budget: int = 4000,
+        compact: bool = False,
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+        force_bypass: bool = False,
+        session_id: Optional[str] = None,
+        semantic_hints: Optional[List[str]] = None,
+        target_layers: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Tool 1: Primary entry point for coding agents to get evidence-backed task context with live buffer sync and domain semantic hints."""
+        buffers = unsaved_buffers or {}
+        # If live unsaved buffers are supplied, synchronize them into incremental index first
+        if buffers:
+            self.index_manager.run_full_or_incremental_index(unsaved_buffers=buffers)
+            self.cache.invalidate_all()
+
+        h_key = ",".join(sorted(semantic_hints or []))
+        l_key = ",".join(sorted(target_layers or []))
+        cache_key = f"{task_query.strip()}::compact={compact}::bypass={force_bypass}::hints={h_key}::layers={l_key}"
+        if not buffers:
+            cached = self.cache.get(cache_key, token_budget)
+            if cached is not None:
+                return cached
+
+        ctx = self.resolver.resolve_task_context(
+            task_query=task_query,
+            token_budget=token_budget,
+            compact=compact,
+            unsaved_buffers=buffers,
+            force_bypass=force_bypass,
+            session_id=session_id,
+            semantic_hints=semantic_hints,
+            target_layers=target_layers,
+        )
+        res = ctx.model_dump()
+        if not buffers:
+            self.cache.set(cache_key, token_budget, res)
+        return res
+
+    def query(
+        self,
+        query_type: str,
+        target_id: str = "",
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        """Tool 2: Bounded structured query for targeted exploration."""
+        conn = self.db_manager.get_connection()
+        try:
+            if query_type == "callers":
+                target_ids = [target_id]
+                if not target_id.startswith("sym:"):
+                    sym_rows = conn.execute("SELECT id FROM symbols WHERE name = ?", (target_id,)).fetchall()
+                    target_ids.extend([r["id"] for r in sym_rows])
+                placeholders = ",".join("?" for _ in target_ids)
+                rows = conn.execute(
+                    f"SELECT source_id, rel_type, evidence_location FROM relationships WHERE target_id IN ({placeholders}) AND rel_type = 'CALLS' LIMIT ?",
+                    (*target_ids, limit),
+                ).fetchall()
+                return {"query_type": query_type, "target": target_id, "results": [dict(r) for r in rows]}
+
+            elif query_type == "symbol":
+                rows = conn.execute(
+                    "SELECT * FROM symbols WHERE name = ? OR id = ? LIMIT ?",
+                    (target_id, target_id, limit),
+                ).fetchall()
+                return {"query_type": query_type, "target": target_id, "results": [dict(r) for r in rows]}
+
+            elif query_type == "feature_files":
+                rows = conn.execute(
+                    "SELECT source_id, evidence_location FROM relationships WHERE target_id = ? LIMIT ?",
+                    (target_id, limit),
+                ).fetchall()
+                return {"query_type": query_type, "target": target_id, "results": [dict(r) for r in rows]}
+
+            elif query_type == "neighbors":
+                rows = conn.execute(
+                    "SELECT source_id, target_id, rel_type, evidence_source FROM relationships WHERE source_id = ? OR target_id = ? LIMIT ?",
+                    (target_id, target_id, limit),
+                ).fetchall()
+                return {"query_type": query_type, "target": target_id, "results": [dict(r) for r in rows]}
+
+            else:
+                return {
+                    "error": f"Unsupported query_type '{query_type}'",
+                    "valid_types": ["callers", "symbol", "feature_files", "neighbors"],
+                }
+        finally:
+            conn.close()
+
+    def batch(self, queries: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Tool 3: Execute batched queries in a single round-trip."""
+        results = []
+        for q in queries[:10]:
+            q_type = q.get("query_type", "")
+            target = q.get("target_id", "")
+            results.append(self.query(query_type=q_type, target_id=target))
+        return {"batch_results": results}
+
+    def edit(
+        self,
+        rel_path: str,
+        symbol_name: str,
+        new_symbol_code: str,
+        expected_ast_fingerprint: str = "",
+        scope: str = "",
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+        write_to_disk: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Tool 4: AST-verified symbol replacement with optional live buffer support and safe disk mode."""
+        buffers = unsaved_buffers or {}
+        res = self.patcher.apply_symbol_replacement(
+            rel_path=rel_path,
+            symbol_name=symbol_name,
+            new_symbol_code=new_symbol_code,
+            expected_ast_fingerprint=expected_ast_fingerprint or None,
+            scope=scope or None,
+            unsaved_buffers=buffers,
+            write_to_disk=write_to_disk,
+        )
+        # Refresh index incrementally for the modified file/buffer
+        self.index_manager.run_full_or_incremental_index(unsaved_buffers=buffers)
+        # Invalidate resolution cache and stale memories
+        self.cache.invalidate_all()
+        self.promotion_engine.invalidate_memories_for_files([rel_path])
+        return res
+
+    def validate(self, test_command: str = "") -> Dict[str, Any]:
+        """Tool 5: Run approved validation commands and compress output without arbitrary shell execution."""
+        cmd = (test_command or "python -m pytest").strip()
+        try:
+            tokens = shlex.split(cmd)
+        except Exception as e:
+            return {"status": "error", "message": f"Invalid command syntax: {e}"}
+
+        if not tokens:
+            return {"status": "error", "message": "Empty command provided."}
+
+        # Check for shell operators or command chaining
+        shell_ops = {"&&", ";", "|", "||", "&", ">", "<", ">>"}
+        if any(t in shell_ops or ";" in t or "|" in t or "&" in t for t in tokens):
+            return {
+                "status": "error",
+                "message": f"Command '{cmd}' is not an approved test or lint runner. Disallowed shell chaining operators detected.",
+            }
+
+        first = tokens[0].lower()
+        is_allowed = False
+        if first in ("python", "python3", "py") and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest":
+            is_allowed = True
+        elif first == "pytest":
+            is_allowed = True
+        elif first == "npm" and len(tokens) >= 2 and tokens[1] == "test":
+            is_allowed = True
+        elif first == "npx" and len(tokens) >= 2 and tokens[1] in ("vitest", "jest"):
+            is_allowed = True
+        elif first in ("ruff", "mypy", "tsc"):
+            is_allowed = True
+
+        if not is_allowed:
+            return {
+                "status": "error",
+                "message": (
+                    f"Command '{cmd}' is not an approved test or lint runner. "
+                    "Approved runners: pytest, python -m pytest, npm test, npx vitest, npx jest, ruff, mypy, tsc"
+                ),
+            }
+
+        exec_tokens = list(tokens)
+        if exec_tokens[0] in ("python", "python3", "py"):
+            exec_tokens[0] = sys.executable
+        elif exec_tokens[0] == "pytest":
+            if not shutil.which("pytest"):
+                exec_tokens = [sys.executable, "-m", "pytest"] + exec_tokens[1:]
+        else:
+            resolved_bin = shutil.which(exec_tokens[0])
+            if resolved_bin:
+                exec_tokens[0] = resolved_bin
+
+        try:
+            proc = subprocess.run(
+                exec_tokens,
+                shell=False,
+                cwd=self.config.repo_root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            report = self.output_compressor.compress_test_output(
+                raw_stdout=proc.stdout,
+                raw_stderr=proc.stderr,
+                exit_code=proc.returncode,
+            )
+            report["command"] = cmd
+            return report
+        except Exception as e:
+            return {"status": "error", "message": f"Validation execution failed: {e}"}
+
+    def record_outcome(
+        self,
+        task_id: str,
+        phase: str,
+        observed_error: str,
+        verified_root_cause: str = "",
+        fix_applied: str = "",
+        status: str = "observed",
+        task_query: Optional[str] = None,
+        verified_entity_ids: Optional[List[str]] = None,
+        verified_files: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Tool 6: Record failure attempt or promote verified solution."""
+        # Handle retrieval failure strikes
+        if phase in ("retrieval", "search", "context") and (status in ("failed", "observed") or "insufficient" in observed_error.lower()):
+            self.bypass_manager.record_failure(
+                query_text=task_query or observed_error,
+                reason="insufficient_evidence",
+                session_id=task_id,
+            )
+
+        # Handle bypass verified resolution
+        if (status in ("promoted", "success") or fix_applied) and task_query and (verified_entity_ids or verified_files):
+            self.bypass_manager.record_bypass_solution(
+                query_text=task_query,
+                verified_entity_ids=verified_entity_ids or [],
+                verified_files=verified_files or [],
+                verified_by="user_confirm" if status == "promoted" else "agent_verified",
+                session_id=task_id,
+            )
+
+        # Outcome-Gated Retrieval Learning:
+        # Feed verified files into self-optimizer with high-confidence user_confirm weights
+        if (status in ("promoted", "success") or fix_applied) and (verified_entity_ids or verified_files):
+            try:
+                all_verified = set(verified_entity_ids or [])
+                for vf in (verified_files or []):
+                    clean_vf = vf.replace("\\", "/").strip()
+                    if clean_vf.startswith("file:"):
+                        all_verified.add(clean_vf)
+                    else:
+                        all_verified.add(f"file:{clean_vf}")
+
+                conn = self.db_manager.get_connection()
+                try:
+                    # Resolve target_log_id and query text robustly
+                    target_log_id = None
+                    target_query = task_query
+
+                    if task_id and task_id.startswith("rlog:"):
+                        target_log_id = task_id
+                        lrow = conn.execute("SELECT query_text FROM retrieval_log WHERE id = ?", (task_id,)).fetchone()
+                        if lrow and not target_query:
+                            target_query = lrow["query_text"]
+                    elif target_query:
+                        lrow = conn.execute(
+                            "SELECT id, query_text FROM retrieval_log WHERE query_text = ? ORDER BY timestamp DESC LIMIT 1",
+                            (target_query,),
+                        ).fetchone()
+                        if lrow:
+                            target_log_id = lrow["id"]
+
+                    if not target_log_id:
+                        lrow = conn.execute("SELECT id, query_text FROM retrieval_log ORDER BY timestamp DESC LIMIT 1").fetchone()
+                        if lrow:
+                            target_log_id = lrow["id"]
+                            if not target_query:
+                                target_query = lrow["query_text"]
+
+                    if target_log_id and target_query:
+                        query_pattern = self.feedback_logger.normalize_query_pattern(target_query)
+
+                        cands = conn.execute(
+                            "SELECT id, entity_id FROM retrieval_candidates WHERE log_id = ?",
+                            (target_log_id,),
+                        ).fetchall()
+                        seen_eids = set()
+
+                        with conn:
+                            for c in cands:
+                                eid = c["entity_id"]
+                                seen_eids.add(eid)
+                                is_rel = eid in all_verified or any(
+                                    (vf in eid or eid in vf) for vf in all_verified
+                                )
+                                conn.execute(
+                                    """
+                                    UPDATE retrieval_candidates
+                                    SET relevance_label = ?, evidence_type = 'user_confirm'
+                                    WHERE id = ?
+                                    """,
+                                    ("relevant" if is_rel else "irrelevant", c["id"]),
+                                )
+
+                            # Insert any missed verified entities into retrieval_candidates
+                            for veid in all_verified:
+                                if veid not in seen_eids:
+                                    conn.execute(
+                                        """
+                                        INSERT OR REPLACE INTO retrieval_candidates
+                                            (log_id, entity_id, base_rrf_score, lexical_rank, graph_rank,
+                                             semantic_rank, final_rank, was_included, relevance_label, evidence_type)
+                                        VALUES (?, ?, 0.0, NULL, NULL, NULL, 999, 0, 'relevant', 'user_confirm')
+                                        """,
+                                        (target_log_id, veid),
+                                    )
+                                    # Directly seed high-confidence positive boost in learned_boosts
+                                    file_hash = self.optimizer._get_entity_file_hash(veid)
+                                    self.optimizer._update_boost(
+                                        conn=conn,
+                                        entity_id=veid,
+                                        query_pattern=query_pattern,
+                                        step=0.035,
+                                        evidence_type="user_confirm",
+                                        file_hash=file_hash,
+                                    )
+
+                        self.optimizer.learn_from_feedback(target_log_id)
+                finally:
+                    conn.close()
+
+                # Always invalidate query cache so warm runs reflect newly learned boosts
+                self.cache.invalidate_all()
+            except Exception:
+                pass
+
+        if status == "promoted" and verified_root_cause and fix_applied:
+            # Reinforce learned vocabulary terms associated with successful outcome
+            if task_query and hasattr(self.resolver, "vocabulary_manager") and self.resolver.vocabulary_manager:
+                try:
+                    q_tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_]+", task_query) if len(t) >= 3]
+                    self.resolver.vocabulary_manager.reinforce_tokens(q_tokens)
+                except Exception:
+                    pass
+
+            promoted = self.memory_manager.promote_verified_solution(
+                task_id=task_id,
+                phase=phase,
+                verified_root_cause=verified_root_cause,
+                fix_applied=fix_applied,
+            )
+            curated_record = self.promotion_engine.promote_to_curated_gotcha(
+                task_id=task_id,
+                subject=f"{phase}: {observed_error[:50]}",
+                verified_root_cause=verified_root_cause,
+                fix_applied=fix_applied,
+                affected_files=verified_files or [],
+            )
+            self.cache.invalidate_all()
+            return {
+                "status": "promoted",
+                "promoted": promoted,
+                "curated_record_id": curated_record.id,
+            }
+        else:
+            rec_id = self.memory_manager.record_attempt(
+                task_id=task_id,
+                phase=phase,
+                observed_error=observed_error,
+                suspected_cause=verified_root_cause or None,
+            )
+            return {"status": "recorded", "record_id": rec_id}
+
+    def record_learned_relationships(
+        self,
+        relationships: List[Dict[str, Any]],
+        session_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Validate and persist learned structural, semantic, and retrieval code relationships."""
+        results = self.dynamic_graph.propose_relationships_batch(relationships, session_id=session_id)
+        self.cache.invalidate_all()
+        return results
+
+    def record_semantic_identities(
+        self,
+        identities: List[Dict[str, Any]],
+        session_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Validate and persist semantic identities and aliases for unconventional file/symbol names."""
+        results = self.semantic_identity_manager.propose_identities_batch(identities, session_id=session_id)
+        self.cache.invalidate_all()
+        return results
+
+    def report_retrieval_failure(
+        self,
+        query_text: str,
+        reason: str = "insufficient_evidence",
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record an explicit retrieval failure attempt toward triggering five-strike bypass."""
+        return self.bypass_manager.record_failure(query_text, reason=reason, session_id=session_id)
+
+    def record_bypass_solution(
+        self,
+        query_text: str,
+        verified_entity_ids: List[str],
+        verified_files: List[str],
+        verified_by: str = "agent_verified",
+        session_id: Optional[str] = None,
+        learned_relationships: Optional[List[Dict[str, Any]]] = None,
+        semantic_identities: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Record verified files and symbols that resolved a task after bypass."""
+        res = self.bypass_manager.record_bypass_solution(
+            query_text=query_text,
+            verified_entity_ids=verified_entity_ids,
+            verified_files=verified_files,
+            verified_by=verified_by,
+            session_id=session_id,
+            learned_relationships=learned_relationships,
+            semantic_identities=semantic_identities,
+        )
+        self.cache.invalidate_all()
+        return res
+
+    def rollback_bypass(self, resolution_id: str) -> Dict[str, Any]:
+        """Roll back a previous bypass resolution."""
+        ok = self.bypass_manager.rollback_resolution(resolution_id)
+        self.cache.invalidate_all()
+        return {"status": "rolled_back" if ok else "not_found", "resolution_id": resolution_id}
+
+    def reconcile_knowledge(self) -> Dict[str, Any]:
+        """Tool 7: Sync curated JSONL ledger and perform incremental source indexing."""
+        res = self.reconciliation_coordinator.reconcile_full()
+        decayed = self.optimizer.decay_stale_boosts()
+        drift_res = self.dynamic_graph.check_code_drift_and_invalidate()
+        identity_drift_res = self.semantic_identity_manager.check_code_drift_and_invalidate()
+        pruned_vocab = 0
+        if hasattr(self.resolver, "vocabulary_manager") and self.resolver.vocabulary_manager:
+            pruned_vocab = self.resolver.vocabulary_manager.prune_stale_tokens()
+        res["stale_boosts_decayed"] = decayed
+        res["dynamic_relationships_reconciled"] = drift_res
+        res["semantic_identities_reconciled"] = identity_drift_res
+        res["stale_vocabulary_pruned"] = pruned_vocab
+        return res
+
+    def get_status(self) -> Dict[str, Any]:
+        """Tool 8: Diagnostic status and health check."""
+        conn = self.db_manager.get_connection()
+        try:
+            files_count = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            symbols_count = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+            features_count = conn.execute("SELECT COUNT(*) FROM features").fetchone()[0]
+            rels_count = conn.execute("SELECT COUNT(*) FROM relationships").fetchone()[0]
+            curated_count = conn.execute("SELECT COUNT(*) FROM curated_records").fetchone()[0]
+            wal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+
+            health_info = self.health_monitor.check_health()
+            learning_stats = self.feedback_logger.get_retrieval_stats()
+            optimization_stats = self.optimizer.get_optimization_stats()
+            boost_summary = self.reranker.get_boost_summary()
+            bypass_stats = self.bypass_manager.get_bypass_stats()
+            dynamic_rel_stats = self.dynamic_graph.get_relationship_stats()
+            semantic_id_stats = self.semantic_identity_manager.get_identity_stats()
+
+            learned_vocab_count = 0
+            try:
+                learned_vocab_count = conn.execute("SELECT COUNT(*) FROM learned_vocabulary;").fetchone()[0]
+            except Exception:
+                pass
+
+            return {
+                "tms_version": __version__,
+                "repo_root": str(self.config.repo_root),
+                "journal_mode": wal_mode,
+                "db_path": str(self.config.db_path),
+                "counts": {
+                    "files": files_count,
+                    "symbols": symbols_count,
+                    "features": features_count,
+                    "relationships": rels_count,
+                    "curated_records": curated_count,
+                    "learned_vocabulary": learned_vocab_count,
+                },
+                "health": health_info.get("status", "healthy"),
+                "health_report": health_info,
+                "cache_size": self.cache.size(),
+                "learning": {
+                    **learning_stats,
+                    **optimization_stats,
+                    **boost_summary,
+                },
+                "bypass": bypass_stats,
+                "dynamic_relationships": dynamic_rel_stats,
+                "semantic_identities": semantic_id_stats,
+            }
+        finally:
+            conn.close()
+
+
+def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
+    """Creates and configures an MCP server exposing the 8 TMS tools."""
+    srv = service or TMSGatewayService()
+    server = MCPServer("tms")
+
+    @server.tool()
+    def resolve_task_context(
+        task_query: str,
+        token_budget: int = 4000,
+        compact: bool = False,
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+        unsaved_buffers_json: Optional[str] = None,
+        force_bypass: bool = False,
+        session_id: Optional[str] = None,
+        semantic_hints: Optional[List[str]] = None,
+        semantic_hints_json: Optional[str] = None,
+        target_layers: Optional[List[str]] = None,
+        target_layers_json: Optional[str] = None,
+    ) -> str:
+        """Primary context retrieval tool. Invoke this first for any user coding task, feature, or bug report to get evidence-backed architecture, enclosing classes, and implementation source code."""
+        buffers = unsaved_buffers
+        if not buffers and unsaved_buffers_json:
+            try:
+                buffers = json.loads(unsaved_buffers_json)
+            except Exception:
+                buffers = None
+
+        hints = semantic_hints
+        if not hints and semantic_hints_json:
+            try:
+                hints = json.loads(semantic_hints_json)
+            except Exception:
+                hints = None
+
+        layers = target_layers
+        if not layers and target_layers_json:
+            try:
+                layers = json.loads(target_layers_json)
+            except Exception:
+                layers = None
+
+        res = srv.resolve_task_context(
+            task_query,
+            token_budget,
+            compact,
+            unsaved_buffers=buffers,
+            force_bypass=force_bypass,
+            session_id=session_id,
+            semantic_hints=hints,
+            target_layers=layers,
+        )
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def query(query_type: str, target_id: str = "", limit: int = 20) -> str:
+        """Execute bounded structured inspection query (callers, symbol, feature_files, neighbors)."""
+        res = srv.query(query_type, target_id, limit)
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def batch(queries_json: str) -> str:
+        """Execute batched structured queries in one request."""
+        try:
+            queries = json.loads(queries_json)
+        except Exception:
+            queries = []
+        res = srv.batch(queries)
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def edit(
+        rel_path: str,
+        symbol_name: str,
+        new_symbol_code: str,
+        expected_ast_fingerprint: str = "",
+        scope: str = "",
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+        unsaved_buffers_json: Optional[str] = None,
+        write_to_disk: Optional[bool] = None,
+    ) -> str:
+        """Perform safe symbol-aware edit after checking AST preconditions, supporting live in-memory buffers."""
+        buffers = unsaved_buffers
+        if not buffers and unsaved_buffers_json:
+            try:
+                buffers = json.loads(unsaved_buffers_json)
+            except Exception:
+                buffers = None
+        res = srv.edit(
+            rel_path,
+            symbol_name,
+            new_symbol_code,
+            expected_ast_fingerprint,
+            scope,
+            unsaved_buffers=buffers,
+            write_to_disk=write_to_disk,
+        )
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def validate(test_command: str = "") -> str:
+        """Run validation command and return compressed failure report."""
+        res = srv.validate(test_command)
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def record_outcome(
+        task_id: str,
+        phase: str,
+        observed_error: str,
+        verified_root_cause: str = "",
+        fix_applied: str = "",
+        status: str = "observed",
+        task_query: Optional[str] = None,
+        verified_entity_ids_json: Optional[str] = None,
+        verified_files_json: Optional[str] = None,
+        relationships_json: Optional[str] = None,
+        semantic_identities_json: Optional[str] = None,
+    ) -> str:
+        """Record task outcome or promote verified failure solution, updating retrieval rankings, dynamic relationships, and semantic identities."""
+        v_entities = None
+        v_files = None
+        v_rels = None
+        v_identities = None
+        if verified_entity_ids_json:
+            try:
+                v_entities = json.loads(verified_entity_ids_json)
+            except Exception:
+                pass
+        if verified_files_json:
+            try:
+                v_files = json.loads(verified_files_json)
+            except Exception:
+                pass
+        if relationships_json:
+            try:
+                v_rels = json.loads(relationships_json)
+            except Exception:
+                pass
+        if semantic_identities_json:
+            try:
+                v_identities = json.loads(semantic_identities_json)
+            except Exception:
+                pass
+
+        if v_rels:
+            srv.record_learned_relationships(v_rels, session_id=task_id)
+        if v_identities:
+            srv.record_semantic_identities(v_identities, session_id=task_id)
+
+        res = srv.record_outcome(
+            task_id=task_id,
+            phase=phase,
+            observed_error=observed_error,
+            verified_root_cause=verified_root_cause,
+            fix_applied=fix_applied,
+            status=status,
+            task_query=task_query,
+            verified_entity_ids=v_entities,
+            verified_files=v_files,
+        )
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def reconcile_knowledge() -> str:
+        """Refresh stale indexes and synchronize curated JSONL ledger."""
+        res = srv.reconcile_knowledge()
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def get_status() -> str:
+        """Return diagnostic health and indexing statistics."""
+        res = srv.get_status()
+        return json.dumps(res, indent=2)
+
+    return server

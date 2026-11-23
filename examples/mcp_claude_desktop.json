@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "tms": {
+      "command": "python",
+      "args": ["-m", "tms.app", "serve"],
+      "cwd": "/path/to/your/project"
+    }
+  }
+}

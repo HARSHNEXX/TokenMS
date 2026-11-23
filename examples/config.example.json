@@ -1,0 +1,7 @@
+{
+  "enable_adaptive_budget": true,
+  "default_token_budget": 3000,
+  "enable_calibrated_reranker": true,
+  "enable_pathway_expansion": true,
+  "enable_query_decomposition": true
+}

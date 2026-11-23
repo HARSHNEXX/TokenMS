@@ -1,0 +1,216 @@
+# src/tms/analyzer/cross_boundary/rust_extractor.py
+"""
+TMS Rust Cross-Boundary Database Extractor
+Detects SQLx macro queries (query!, query_as!) and Diesel ORM constructs (table!,
+insert_into, update, delete, table.filter) in Rust (.rs) files, establishing direct
+edges between Rust source modules and SQLite/PostgreSQL schema tables.
+"""
+
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Set, Tuple
+
+from tms.analyzer.cross_boundary.base import BaseCrossBoundaryExtractor
+from tms.models import ConfidenceStatus, Entity, EntityType, Relationship, RelationshipType
+
+
+class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
+    """Extracts database schema entities and table query operations from Rust code."""
+
+    def supports_file(self, rel_path: str) -> bool:
+        norm = rel_path.replace("\\", "/").lower()
+        return norm.endswith(".rs")
+
+    def extract(
+        self, rel_path: str, content_bytes: bytes
+    ) -> Tuple[List[Entity], List[Relationship]]:
+        text = content_bytes.decode("utf-8", errors="ignore")
+        entities: List[Entity] = []
+        relationships: List[Relationship] = []
+        file_entity_id = f"file:{rel_path}"
+        seen_table_ids: Set[str] = set()
+
+        # 1. SQLx Queries (query!, query_as!, and runtime query calls)
+        # Examples:
+        # sqlx::query!("SELECT id, email FROM users WHERE id = $1", user_id)
+        # query_as!(Order, "INSERT INTO orders (id, total) VALUES ($1, $2)", ...)
+        # query!("UPDATE accounts SET balance = $1 WHERE id = $2", ...)
+        # query!("DELETE FROM sessions WHERE token = $1", ...)
+        sqlx_pattern = re.compile(
+            r'(?:sqlx::)?query(?:_as)?!?\s*\(\s*(?:[A-Za-z0-9_<>]+,\s*)?'
+            r'(?P<quote>r#*["\']|["\'])(?P<sql>.*?)(?P=quote)',
+            re.DOTALL,
+        )
+
+        for match in sqlx_pattern.finditer(text):
+            sql_text = match.group("sql")
+            start_line = text[: match.start()].count("\n") + 1
+
+            # Check writes: INSERT INTO, UPDATE, DELETE FROM
+            write_matches = re.findall(
+                r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+([a-zA-Z0-9_]+)",
+                sql_text,
+                re.IGNORECASE,
+            )
+            for tbl in write_matches:
+                tbl_lower = tbl.lower()
+                target_id = f"table:{tbl_lower}"
+                if target_id not in seen_table_ids:
+                    seen_table_ids.add(target_id)
+                    entities.append(
+                        Entity(
+                            id=target_id,
+                            entity_type=EntityType.TABLE,
+                            name=tbl_lower,
+                        )
+                    )
+                rel_id = f"rel:{file_entity_id}:WRITES_TABLE:{tbl_lower}:{start_line}"
+                relationships.append(
+                    Relationship(
+                        id=rel_id,
+                        source_id=file_entity_id,
+                        target_id=target_id,
+                        rel_type=RelationshipType.WRITES_TABLE,
+                        evidence_source=f"sqlx_query('{tbl_lower}')",
+                        evidence_location=f"{rel_path}:{start_line}",
+                        confidence=ConfidenceStatus.VERIFIED,
+                    )
+                )
+
+            # Check reads: FROM, JOIN
+            read_matches = re.findall(
+                r"\b(?:FROM|JOIN)\s+([a-zA-Z0-9_]+)",
+                sql_text,
+                re.IGNORECASE,
+            )
+            for tbl in read_matches:
+                tbl_lower = tbl.lower()
+                # Skip SQL keywords that might follow FROM/JOIN in complex clauses
+                if tbl_lower in ("select", "where", "values", "dual"):
+                    continue
+                target_id = f"table:{tbl_lower}"
+                if target_id not in seen_table_ids:
+                    seen_table_ids.add(target_id)
+                    entities.append(
+                        Entity(
+                            id=target_id,
+                            entity_type=EntityType.TABLE,
+                            name=tbl_lower,
+                        )
+                    )
+                rel_id = f"rel:{file_entity_id}:READS_TABLE:{tbl_lower}:{start_line}"
+                relationships.append(
+                    Relationship(
+                        id=rel_id,
+                        source_id=file_entity_id,
+                        target_id=target_id,
+                        rel_type=RelationshipType.READS_TABLE,
+                        evidence_source=f"sqlx_query('{tbl_lower}')",
+                        evidence_location=f"{rel_path}:{start_line}",
+                        confidence=ConfidenceStatus.VERIFIED,
+                    )
+                )
+
+        # 2. Diesel ORM table! schema macros
+        # Example:
+        # diesel::table! {
+        #     users (id) {
+        #         id -> Integer,
+        #         name -> Text,
+        #     }
+        # }
+        diesel_table_pattern = re.compile(
+            r"(?:diesel::)?table!\s*\{\s*([a-zA-Z0-9_]+)\s*\(",
+            re.MULTILINE,
+        )
+        for match in diesel_table_pattern.finditer(text):
+            tbl = match.group(1).lower()
+            start_line = text[: match.start()].count("\n") + 1
+            target_id = f"table:{tbl}"
+            if target_id not in seen_table_ids:
+                seen_table_ids.add(target_id)
+                entities.append(
+                    Entity(
+                        id=target_id,
+                        entity_type=EntityType.TABLE,
+                        name=tbl,
+                        path=rel_path,
+                    )
+                )
+            rel_id = f"rel:{file_entity_id}:MIGRATES:{tbl}:{start_line}"
+            relationships.append(
+                Relationship(
+                    id=rel_id,
+                    source_id=file_entity_id,
+                    target_id=target_id,
+                    rel_type=RelationshipType.MIGRATES,
+                    evidence_source=f"diesel_table_macro('{tbl}')",
+                    evidence_location=f"{rel_path}:{start_line}",
+                    confidence=ConfidenceStatus.VERIFIED,
+                )
+            )
+
+        # 3. Diesel DSL write queries: insert_into, update, delete
+        # diesel::insert_into(users::table) or insert_into(orders::table)
+        diesel_write_pattern = re.compile(
+            r"(?:diesel::)?(?:insert_into|update|delete)\s*\(\s*([a-zA-Z0-9_]+)::table\)",
+            re.MULTILINE,
+        )
+        for match in diesel_write_pattern.finditer(text):
+            tbl = match.group(1).lower()
+            start_line = text[: match.start()].count("\n") + 1
+            target_id = f"table:{tbl}"
+            if target_id not in seen_table_ids:
+                seen_table_ids.add(target_id)
+                entities.append(
+                    Entity(
+                        id=target_id,
+                        entity_type=EntityType.TABLE,
+                        name=tbl,
+                    )
+                )
+            rel_id = f"rel:{file_entity_id}:WRITES_TABLE:{tbl}:{start_line}"
+            relationships.append(
+                Relationship(
+                    id=rel_id,
+                    source_id=file_entity_id,
+                    target_id=target_id,
+                    rel_type=RelationshipType.WRITES_TABLE,
+                    evidence_source=f"diesel_write('{tbl}')",
+                    evidence_location=f"{rel_path}:{start_line}",
+                    confidence=ConfidenceStatus.VERIFIED,
+                )
+            )
+
+        # 4. Diesel DSL read queries: table.filter, table.select, table.find, table.load
+        diesel_read_pattern = re.compile(
+            r"([a-zA-Z0-9_]+)::table\.(?:filter|select|find|order|load|first)\b",
+            re.MULTILINE,
+        )
+        for match in diesel_read_pattern.finditer(text):
+            tbl = match.group(1).lower()
+            start_line = text[: match.start()].count("\n") + 1
+            target_id = f"table:{tbl}"
+            if target_id not in seen_table_ids:
+                seen_table_ids.add(target_id)
+                entities.append(
+                    Entity(
+                        id=target_id,
+                        entity_type=EntityType.TABLE,
+                        name=tbl,
+                    )
+                )
+            rel_id = f"rel:{file_entity_id}:READS_TABLE:{tbl}:{start_line}"
+            relationships.append(
+                Relationship(
+                    id=rel_id,
+                    source_id=file_entity_id,
+                    target_id=target_id,
+                    rel_type=RelationshipType.READS_TABLE,
+                    evidence_source=f"diesel_read('{tbl}')",
+                    evidence_location=f"{rel_path}:{start_line}",
+                    confidence=ConfidenceStatus.VERIFIED,
+                )
+            )
+
+        return entities, relationships

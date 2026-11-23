@@ -1,0 +1,21 @@
+{
+  "bias": -2.9267512437328707,
+  "weights": {
+    "lexical_rrf": 16.071725845336914,
+    "graph_rrf": 13.900927543640137,
+    "semantic_rrf": 10.435711860656738,
+    "channel_consensus": 1.093137502670288,
+    "pathway_boost": 2.1733345985412598,
+    "path_token_overlap": 2.093853235244751,
+    "is_service": 0.8327426314353943,
+    "is_repo": 0.9275907278060913,
+    "is_model": 0.7690686583518982,
+    "is_ui_congruent": 0.9338976144790649,
+    "is_router_congruent": 1.0111182928085327,
+    "is_serverless": 0.9707998633384705,
+    "is_class_symbol": 0.07667667418718338,
+    "is_vendor_noise": -2.4424171447753906,
+    "is_unwanted_test": -1.921448826789856,
+    "is_boilerplate": -1.4218045473098755
+  }
+}
