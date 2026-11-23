@@ -22,3 +22,7 @@ TokenMS operates strictly local-first:
 - Zero external network requests or third-party cloud API dependencies for core retrieval.
 - AST symbol patching is guarded by structural preconditions and atomic file replacement.
 - File indexing respects `.gitignore` rules and does not traverse sensitive system directories.
+
+
+
+email at -harshnexx@gmail.com
