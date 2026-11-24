@@ -23,6 +23,7 @@ from mcp.server.mcpserver import MCPServer
 
 from tms import __version__
 from tms.analyzer.incremental import IncrementalIndexManager
+from tms.analyzer.outline import OutlineExtractor, read_symbol_or_range as read_symbol_or_range_helper
 from tms.config import TMSConfig
 from tms.context.resolver import TaskContextResolver
 from tms.editing.patcher import SafeSymbolPatcher
@@ -57,15 +58,22 @@ class TMSGatewayService:
         self.index_manager = IncrementalIndexManager(self.config, self.writer_queue)
         self.resolver = TaskContextResolver(self.config, self.db_manager)
         self.patcher = SafeSymbolPatcher(self.config)
+        self.outline_extractor = OutlineExtractor(repo_root=self.config.repo_root, config=self.config)
+        self._active_unsaved_buffer_overlay = False
         self.memory_manager = ProceduralMemoryManager(self.config, self.writer_queue)
         self.output_compressor = TerminalOutputCompressor()
 
         # Phase 6-8 integrations
-        self.cache = ContextResolutionCache()
+        self.cache = ContextResolutionCache(db_manager=self.db_manager)
         self.health_monitor = RuntimeHealthMonitor(self.config, self.db_manager)
         self.promotion_engine = MemoryPromotionEngine(self.config, self.writer_queue, self.ledger_manager)
         self.reconciliation_coordinator = ReconciliationCoordinator(
-            self.config, self.db_manager, self.ledger_manager, self.index_manager, self.cache
+            self.config,
+            self.db_manager,
+            self.ledger_manager,
+            self.index_manager,
+            self.cache,
+            resolver=self.resolver,
         )
 
         # Self-improving retrieval learning subsystem (v0.6.0a & v0.7.0a & v0.8.0a)
@@ -76,6 +84,16 @@ class TMSGatewayService:
         self.dynamic_graph = self.resolver.dynamic_graph
         self.semantic_identity_manager = self.resolver.semantic_identity_manager
         self.bypass_manager = self.resolver.bypass_manager
+
+    def _invalidate_resolver_caches(self) -> None:
+        """Invalidate downstream retrieval/graph/semantic caches inside TaskContextResolver."""
+        if hasattr(self.resolver, "invalidate_caches"):
+            self.resolver.invalidate_caches()
+            return
+        for attr in ("traversal_engine", "vocabulary_manager", "semantic_retriever"):
+            comp = getattr(self.resolver, attr, None)
+            if comp is not None and hasattr(comp, "invalidate_cache"):
+                comp.invalidate_cache()
 
     def resolve_task_context(
         self,
@@ -90,10 +108,18 @@ class TMSGatewayService:
     ) -> Dict[str, Any]:
         """Tool 1: Primary entry point for coding agents to get evidence-backed task context with live buffer sync and domain semantic hints."""
         buffers = unsaved_buffers or {}
-        # If live unsaved buffers are supplied, synchronize them into incremental index first
+        # If live unsaved buffers are supplied, synchronize them into incremental index first;
+        # when transitioning back from an active buffer overlay to None/{}, re-reconcile disk.
         if buffers:
+            self._active_unsaved_buffer_overlay = True
             self.index_manager.run_full_or_incremental_index(unsaved_buffers=buffers)
             self.cache.invalidate_all()
+            self._invalidate_resolver_caches()
+        elif self._active_unsaved_buffer_overlay:
+            self._active_unsaved_buffer_overlay = False
+            self.index_manager.run_full_or_incremental_index(unsaved_buffers=None)
+            self.cache.invalidate_all()
+            self._invalidate_resolver_caches()
 
         h_key = ",".join(sorted(semantic_hints or []))
         l_key = ",".join(sorted(target_layers or []))
@@ -186,6 +212,7 @@ class TMSGatewayService:
         scope: str = "",
         unsaved_buffers: Optional[Dict[str, str]] = None,
         write_to_disk: Optional[bool] = None,
+        expected_disk_sha256: str = "",
     ) -> Dict[str, Any]:
         """Tool 4: AST-verified symbol replacement with optional live buffer support and safe disk mode."""
         buffers = unsaved_buffers or {}
@@ -197,13 +224,88 @@ class TMSGatewayService:
             scope=scope or None,
             unsaved_buffers=buffers,
             write_to_disk=write_to_disk,
+            expected_disk_sha256=expected_disk_sha256 or None,
         )
+        if buffers:
+            self._active_unsaved_buffer_overlay = True
         # Refresh index incrementally for the modified file/buffer
-        self.index_manager.run_full_or_incremental_index(unsaved_buffers=buffers)
-        # Invalidate resolution cache and stale memories
+        self.index_manager.run_full_or_incremental_index(unsaved_buffers=buffers or None)
+        # Invalidate resolution cache, resolver sub-caches, outline cache, and stale memories
         self.cache.invalidate_all()
+        self._invalidate_resolver_caches()
+        self.outline_extractor.cache.invalidate_paths([rel_path])
         self.promotion_engine.invalidate_memories_for_files([rel_path])
         return res
+
+    def batch_edit(
+        self,
+        edits: List[Dict[str, Any]],
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+        write_to_disk: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Transactional two-phase multi-symbol replacement using SafeSymbolPatcher."""
+        buffers = unsaved_buffers if unsaved_buffers is not None else {}
+        res = self.patcher.apply_symbol_replacements_batch(
+            edits=edits,
+            unsaved_buffers=buffers,
+            write_to_disk=write_to_disk,
+        )
+        updated_buffers = res.get("updated_buffers", buffers)
+        if updated_buffers:
+            self._active_unsaved_buffer_overlay = True
+        self.index_manager.run_full_or_incremental_index(unsaved_buffers=updated_buffers or None)
+        self.cache.invalidate_all()
+        self._invalidate_resolver_caches()
+        affected_paths = sorted({
+            *(e.get("rel_path", "") for e in edits if isinstance(e, dict) and e.get("rel_path")),
+            *(res.get("committed_files") or []),
+        })
+        if affected_paths:
+            self.outline_extractor.cache.invalidate_paths(affected_paths)
+            self.promotion_engine.invalidate_memories_for_files(affected_paths)
+        return res
+
+    def get_file_outline(
+        self,
+        file_path: str,
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+        max_symbols: int = 120,
+        max_tokens: int = 2000,
+        use_cache: bool = True,
+    ) -> Dict[str, Any]:
+        """Return a bounded canonical FileOutline dict for a repository file or unsaved buffer."""
+        outline = self.outline_extractor.extract_outline(
+            file_path=file_path,
+            unsaved_buffers=unsaved_buffers,
+            max_symbols=max_symbols,
+            max_tokens=max_tokens,
+            use_cache=use_cache,
+        )
+        return outline.model_dump()
+
+    def read_symbol_or_range(
+        self,
+        file_path: str,
+        symbol_id: Optional[str] = None,
+        symbol_name: Optional[str] = None,
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+        max_lines: int = 200,
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Perform a bounded follow-up read of a specific symbol or line range."""
+        return read_symbol_or_range_helper(
+            repo_root=self.config.repo_root,
+            file_path=file_path,
+            symbol_id=symbol_id,
+            symbol_name=symbol_name,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+            unsaved_buffers=unsaved_buffers,
+            config=self.config,
+            extractor=self.outline_extractor,
+        )
 
     def validate(self, test_command: str = "") -> Dict[str, Any]:
         """Tool 5: Run approved validation commands and compress output without arbitrary shell execution."""
@@ -399,6 +501,7 @@ class TMSGatewayService:
 
                 # Always invalidate query cache so warm runs reflect newly learned boosts
                 self.cache.invalidate_all()
+                self._invalidate_resolver_caches()
             except Exception:
                 pass
 
@@ -425,6 +528,7 @@ class TMSGatewayService:
                 affected_files=verified_files or [],
             )
             self.cache.invalidate_all()
+            self._invalidate_resolver_caches()
             return {
                 "status": "promoted",
                 "promoted": promoted,
@@ -499,7 +603,10 @@ class TMSGatewayService:
 
     def reconcile_knowledge(self) -> Dict[str, Any]:
         """Tool 7: Sync curated JSONL ledger and perform incremental source indexing."""
+        self._active_unsaved_buffer_overlay = False
         res = self.reconciliation_coordinator.reconcile_full()
+        self._invalidate_resolver_caches()
+        self.outline_extractor.cache.invalidate_all()
         decayed = self.optimizer.decay_stale_boosts()
         drift_res = self.dynamic_graph.check_code_drift_and_invalidate()
         identity_drift_res = self.semantic_identity_manager.check_code_drift_and_invalidate()
@@ -738,6 +845,78 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
     def get_status() -> str:
         """Return diagnostic health and indexing statistics."""
         res = srv.get_status()
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def outline(
+        file_path: str,
+        max_symbols: int = 120,
+        max_tokens: int = 2000,
+        use_cache: bool = True,
+        unsaved_buffers_json: Optional[str] = None,
+    ) -> str:
+        """Extract a bounded structural outline for a repository file without reading the full body."""
+        buffers = None
+        if unsaved_buffers_json:
+            try:
+                buffers = json.loads(unsaved_buffers_json)
+            except Exception:
+                buffers = None
+        res = srv.get_file_outline(
+            file_path=file_path,
+            unsaved_buffers=buffers,
+            max_symbols=max_symbols,
+            max_tokens=max_tokens,
+            use_cache=use_cache,
+        )
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def read_range(
+        file_path: str,
+        symbol_id: str = "",
+        symbol_name: str = "",
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+        max_lines: int = 200,
+        unsaved_buffers_json: Optional[str] = None,
+    ) -> str:
+        """Perform a bounded follow-up read of an exact symbol or line range in a repository file."""
+        buffers = None
+        if unsaved_buffers_json:
+            try:
+                buffers = json.loads(unsaved_buffers_json)
+            except Exception:
+                buffers = None
+        res = srv.read_symbol_or_range(
+            file_path=file_path,
+            symbol_id=symbol_id or None,
+            symbol_name=symbol_name or None,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+            unsaved_buffers=buffers,
+        )
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def batch_edit(
+        edits_json: str,
+        unsaved_buffers_json: Optional[str] = None,
+        write_to_disk: Optional[bool] = None,
+    ) -> str:
+        """Perform transactional two-phase multi-symbol replacement across one or more files."""
+        try:
+            edits = json.loads(edits_json)
+        except Exception as exc:
+            return json.dumps({"status": "error", "message": f"Invalid edits_json: {exc}"}, indent=2)
+        buffers = None
+        if unsaved_buffers_json:
+            try:
+                buffers = json.loads(unsaved_buffers_json)
+            except Exception:
+                buffers = None
+        res = srv.batch_edit(edits=edits, unsaved_buffers=buffers, write_to_disk=write_to_disk)
         return json.dumps(res, indent=2)
 
     return server

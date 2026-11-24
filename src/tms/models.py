@@ -196,6 +196,8 @@ class ResolvedTaskContext(BaseModel):
     constraints: List[str] = Field(default_factory=list)
     memory: List[Dict[str, Any]] = Field(default_factory=list)
     uncertainties: List[str] = Field(default_factory=list)
+    omitted_dependencies: List[Dict[str, Any]] = Field(default_factory=list)
+    coverage_complete: bool = True
     token_estimate: int = 0
     allocated_budget: int = 3000
     stop_reason: str = "base_budget_sufficient"

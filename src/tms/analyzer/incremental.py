@@ -6,6 +6,7 @@ updating symbols, features, graph relationships, and FTS5 indexes atomically.
 Keeps write transactions short by reading disks and parsing ASTs outside SQLite locks.
 """
 
+from collections import defaultdict
 import json
 from pathlib import Path
 import re
@@ -13,12 +14,19 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import sqlite3
 
 from tms.analyzer.cross_boundary.registry import CrossBoundaryRegistry
+from tms.analyzer.ownership import (
+    DEFAULT_DB_SCHEMA,
+    DEFAULT_PACKAGE_SCOPE,
+    detect_package_scope,
+    parse_scoped_entity_id,
+)
 from tms.analyzer.parser import CodeParser
 from tms.analyzer.scanner import RepositoryScanner, ScannedFile
 from tms.analyzer.feature_seeders.registry import FeatureSeederRegistry
 from tms.config import TMSConfig
 from tms.models import ConfidenceStatus, EntityType
 from tms.retrieval.semantic import SemanticRetriever
+from tms.runtime.cache import read_index_generation, read_index_generation_from_conn
 from tms.storage.writer import WriterQueue
 
 
@@ -57,6 +65,281 @@ class IncrementalIndexManager:
         self.feature_registry = FeatureSeederRegistry(config)
         self.cross_boundary_registry = CrossBoundaryRegistry(config)
         self.semantic_retriever = SemanticRetriever(config, writer_queue.db_manager)
+
+    @staticmethod
+    def _ensure_metadata_table(db_conn: sqlite3.Connection) -> None:
+        db_conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+    @classmethod
+    def _bump_index_generation_conn(cls, db_conn: sqlite3.Connection) -> int:
+        cls._ensure_metadata_table(db_conn)
+        current = read_index_generation_from_conn(db_conn)
+        new_gen = current + 1
+        db_conn.execute(
+            """
+            INSERT INTO metadata (key, value, updated_at)
+            VALUES ('index_generation', ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = CURRENT_TIMESTAMP;
+            """,
+            (str(new_gen),),
+        )
+        return new_gen
+
+    def bump_index_generation(self) -> int:
+        """Increment and persist the index_generation counter atomically."""
+        return self.writer_queue.execute_write(self._bump_index_generation_conn)
+
+    def get_index_generation(self) -> int:
+        """Return the current persisted index_generation counter."""
+        return read_index_generation(self.writer_queue.db_manager)
+
+    @staticmethod
+    def _delete_by_ids(
+        db_conn: sqlite3.Connection, table: str, column: str, ids: List[str]
+    ) -> None:
+        if not ids:
+            return
+        chunk_size = 400
+        for i in range(0, len(ids), chunk_size):
+            chunk = ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            db_conn.execute(
+                f"DELETE FROM {table} WHERE {column} IN ({placeholders})",
+                chunk,
+            )
+
+    def _purge_file_artifacts(
+        self, db_conn: sqlite3.Connection, rel_path: str, *, is_deleted: bool
+    ) -> Set[str]:
+        """Purge symbols, entities, relationships, FTS5, and embeddings for a file path."""
+        file_id = f"file:{rel_path}"
+        sym_ids = [
+            r["id"]
+            for r in db_conn.execute(
+                "SELECT id FROM symbols WHERE file_path = ?", (rel_path,)
+            ).fetchall()
+        ]
+        ent_ids = [
+            r["id"]
+            for r in db_conn.execute(
+                "SELECT id FROM entities WHERE path = ?", (rel_path,)
+            ).fetchall()
+        ]
+
+        if is_deleted:
+            db_conn.execute("DELETE FROM files WHERE path = ?", (rel_path,))
+        db_conn.execute("DELETE FROM symbols WHERE file_path = ?", (rel_path,))
+        db_conn.execute("DELETE FROM entities WHERE path = ?", (rel_path,))
+        db_conn.execute(
+            "DELETE FROM relationships WHERE evidence_location = ? OR evidence_location LIKE ? OR source_id = ? OR target_id = ?",
+            (rel_path, f"{rel_path}:%", file_id, file_id),
+        )
+        if is_deleted:
+            all_owned_ids = sym_ids + ent_ids
+            self._delete_by_ids(db_conn, "relationships", "source_id", all_owned_ids)
+            self._delete_by_ids(db_conn, "relationships", "target_id", sym_ids)
+
+        ids_to_purge = sorted({file_id, *sym_ids, *ent_ids})
+        self._delete_by_ids(db_conn, "fts_entities", "entity_id", ids_to_purge)
+        self._delete_by_ids(db_conn, "entity_embeddings", "entity_id", ids_to_purge)
+
+        db_conn.execute(
+            "DELETE FROM fts_entities WHERE entity_id = ? OR entity_id LIKE ?",
+            (file_id, f"sym:{rel_path}:%"),
+        )
+        db_conn.execute(
+            "DELETE FROM entity_embeddings WHERE entity_id = ? OR entity_id LIKE ?",
+            (file_id, f"sym:{rel_path}:%"),
+        )
+        return set(sym_ids)
+
+    def _link_cross_boundary_ownership(self, db_conn: sqlite3.Connection) -> int:
+        """
+        Order-independent post-parse cross-boundary ownership linker.
+        Resolves READS_TABLE, WRITES_TABLE, USES_RPC, and CALLS_API edges to
+        owning package definitions (VERIFIED for same-package, INFERRED for unique
+        cross-package owner) or marks ConfidenceStatus.AMBIGUOUS when multiple
+        packages collide without a local package owner.
+        """
+        ent_rows = db_conn.execute(
+            "SELECT id, entity_type, name, path, scope, metadata_json FROM entities"
+        ).fetchall()
+        exposed_api_ids = {
+            r["target_id"]
+            for r in db_conn.execute(
+                "SELECT target_id FROM relationships WHERE rel_type = 'EXPOSES_ENDPOINT'"
+            ).fetchall()
+        }
+
+        owners_by_key: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+        entity_meta_by_id: Dict[str, Dict[str, Any]] = {}
+
+        for row in ent_rows:
+            eid = row["id"]
+            meta: Dict[str, Any] = {}
+            if row["metadata_json"]:
+                try:
+                    loaded = json.loads(row["metadata_json"])
+                    if isinstance(loaded, dict):
+                        meta = loaded
+                except Exception:
+                    meta = {}
+            entity_meta_by_id[eid] = meta
+
+            parsed = parse_scoped_entity_id(eid)
+            kind = parsed.get("kind") or ""
+            if kind not in ("table", "rpc", "api"):
+                continue
+
+            is_def = meta.get("is_definition")
+            if is_def is False or meta.get("unresolved_owner") is True:
+                continue
+            if is_def is None:
+                if kind == "api":
+                    if eid not in exposed_api_ids and meta.get("kind") != "supabase_edge_function":
+                        continue
+                    if not row["path"]:
+                        continue
+                else:
+                    if not row["path"]:
+                        continue
+
+            pkg = (
+                meta.get("package_scope")
+                or parsed.get("package_scope")
+                or (
+                    detect_package_scope(row["path"], repo_root=self.config.repo_root)
+                    if row["path"]
+                    else DEFAULT_PACKAGE_SCOPE
+                )
+            )
+            schema = (meta.get("schema") or parsed.get("schema") or DEFAULT_DB_SCHEMA).lower()
+            name_lower = (parsed.get("name") or row["name"] or "").lower()
+            if not name_lower:
+                continue
+
+            owners_by_key[(kind, name_lower)].append({
+                "id": eid,
+                "pkg": pkg,
+                "schema": schema,
+                "path": row["path"],
+            })
+
+        for key in owners_by_key:
+            owners_by_key[key].sort(key=lambda o: o["id"])
+
+        cb_rows = db_conn.execute(
+            """
+            SELECT id, source_id, target_id, rel_type, evidence_location, confidence, ambiguity_details
+            FROM relationships
+            WHERE rel_type IN ('READS_TABLE', 'WRITES_TABLE', 'USES_RPC', 'CALLS_API')
+            """
+        ).fetchall()
+
+        updated = 0
+        for r in cb_rows:
+            raw_target = r["target_id"]
+            is_candidate = raw_target.startswith("candidate:")
+            lookup_target = raw_target[len("candidate:") :] if is_candidate else raw_target
+            parsed_t = parse_scoped_entity_id(lookup_target)
+            kind = parsed_t.get("kind") or ""
+            if kind not in ("table", "rpc", "api"):
+                continue
+
+            tgt_name = parsed_t.get("name") or ""
+            tgt_name_lower = tgt_name.lower()
+            tgt_schema = (parsed_t.get("schema") or DEFAULT_DB_SCHEMA).lower()
+            if not tgt_name_lower:
+                continue
+
+            src_id = r["source_id"]
+            if src_id.startswith("file:"):
+                caller_file = src_id[len("file:") :]
+            elif src_id.startswith("sym:") and ":" in src_id[4:]:
+                caller_file = src_id[4:].split(":", 1)[0]
+            else:
+                caller_file = (r["evidence_location"] or "").split(":", 1)[0]
+
+            caller_pkg = detect_package_scope(caller_file, repo_root=self.config.repo_root)
+            all_owners = owners_by_key.get((kind, tgt_name_lower), [])
+            if tgt_schema != DEFAULT_DB_SCHEMA:
+                schema_owners = [o for o in all_owners if o["schema"] == tgt_schema]
+                candidates = schema_owners if schema_owners else all_owners
+            else:
+                candidates = all_owners
+
+            target_meta = entity_meta_by_id.get(lookup_target, {})
+            was_unresolved_placeholder = (
+                is_candidate
+                or target_meta.get("unresolved_owner") is True
+                or target_meta.get("is_definition") is False
+            )
+
+            new_target = raw_target
+            new_conf = r["confidence"]
+            new_ambig = r["ambiguity_details"]
+
+            same_pkg = [o for o in candidates if o["pkg"] == caller_pkg]
+            if len(same_pkg) == 1:
+                new_target = same_pkg[0]["id"]
+                new_conf = ConfidenceStatus.VERIFIED.value
+                new_ambig = None
+            elif len(same_pkg) > 1:
+                exact = [o for o in same_pkg if o["id"] == lookup_target]
+                if len(exact) == 1 and tgt_schema != DEFAULT_DB_SCHEMA:
+                    new_target = exact[0]["id"]
+                    new_conf = ConfidenceStatus.VERIFIED.value
+                    new_ambig = None
+                else:
+                    new_target = f"candidate:{parsed_t['bare_id']}"
+                    new_conf = ConfidenceStatus.AMBIGUOUS.value
+                    new_ambig = (
+                        f"Multiple {kind} definitions for '{tgt_name}' in package '{caller_pkg}': "
+                        + ", ".join(o["id"] for o in same_pkg)
+                    )
+            elif len(candidates) == 1:
+                owner = candidates[0]
+                new_target = owner["id"]
+                new_conf = (
+                    ConfidenceStatus.VERIFIED.value
+                    if owner["pkg"] == caller_pkg
+                    else ConfidenceStatus.INFERRED.value
+                )
+                new_ambig = None
+            elif len(candidates) >= 2:
+                new_target = raw_target if is_candidate else f"candidate:{parsed_t['bare_id']}"
+                new_conf = ConfidenceStatus.AMBIGUOUS.value
+                new_ambig = (
+                    f"Ambiguous {kind} '{tgt_name}' for caller package '{caller_pkg}'; "
+                    f"colliding owners: {', '.join(o['id'] for o in candidates)}"
+                )
+            elif was_unresolved_placeholder:
+                new_target = raw_target
+                new_conf = ConfidenceStatus.UNRESOLVED.value
+                new_ambig = f"No owning {kind} definition found for '{tgt_name}' in package '{caller_pkg}' or repository."
+
+            if (
+                new_target != raw_target
+                or new_conf != r["confidence"]
+                or new_ambig != r["ambiguity_details"]
+            ):
+                db_conn.execute(
+                    "UPDATE relationships SET target_id = ?, confidence = ?, ambiguity_details = ? WHERE id = ?",
+                    (new_target, new_conf, new_ambig, r["id"]),
+                )
+                updated += 1
+
+        return updated
 
     def run_full_or_incremental_index(self, unsaved_buffers: Optional[Dict[str, str]] = None) -> Dict[str, int]:
         """Perform scan, detect diffs against SQLite, and update changed entities, overlaying unsaved buffers."""
@@ -123,19 +406,15 @@ class IncrementalIndexManager:
             })
 
         def _atomic_update(db_conn: sqlite3.Connection) -> Dict[str, int]:
+            self._ensure_metadata_table(db_conn)
+            removed_sym_ids: Set[str] = set()
+            current_new_sym_ids: Set[str] = set()
+
             # 1. Handle deleted files
             for del_path in deleted_paths:
-                file_id = f"file:{del_path}"
-                db_conn.execute("DELETE FROM files WHERE path = ?", (del_path,))
-                db_conn.execute("DELETE FROM symbols WHERE file_path = ?", (del_path,))
-                db_conn.execute("DELETE FROM entities WHERE path = ?", (del_path,))
-                # Bug #6: Delete relationships by evidence_location to avoid orphaned symbol/table edges
-                db_conn.execute(
-                    "DELETE FROM relationships WHERE evidence_location = ? OR evidence_location LIKE ? OR source_id = ? OR target_id = ?",
-                    (del_path, f"{del_path}:%", file_id, file_id),
+                removed_sym_ids.update(
+                    self._purge_file_artifacts(db_conn, del_path, is_deleted=True)
                 )
-                db_conn.execute("DELETE FROM fts_entities WHERE entity_id = ? OR entity_id LIKE ?", (file_id, f"sym:{del_path}:%"))
-                db_conn.execute("DELETE FROM entity_embeddings WHERE entity_id = ? OR entity_id LIKE ?", (file_id, f"sym:{del_path}:%"))
 
             # 2. Handle added or modified files (pure fast SQL writes)
             symbols_indexed = 0
@@ -156,15 +435,10 @@ class IncrementalIndexManager:
                     (scanned.rel_path, scanned.sha256_hash, scanned.size_bytes, scanned.language),
                 )
 
-                # Clear previous symbols, entities, and relationships for this file
-                db_conn.execute("DELETE FROM symbols WHERE file_path = ?", (scanned.rel_path,))
-                db_conn.execute("DELETE FROM entities WHERE path = ?", (scanned.rel_path,))
-                # Bug #6: Delete by evidence_location
-                db_conn.execute(
-                    "DELETE FROM relationships WHERE evidence_location = ? OR evidence_location LIKE ? OR source_id = ? OR target_id = ?",
-                    (scanned.rel_path, f"{scanned.rel_path}:%", file_id, file_id),
+                # Clear previous symbols, entities, relationships, FTS5, and embeddings for this file
+                removed_sym_ids.update(
+                    self._purge_file_artifacts(db_conn, scanned.rel_path, is_deleted=False)
                 )
-                db_conn.execute("DELETE FROM fts_entities WHERE entity_id = ? OR entity_id LIKE ?", (file_id, f"sym:{scanned.rel_path}:%"))
 
                 # Index file entity in FTS5
                 db_conn.execute(
@@ -174,6 +448,7 @@ class IncrementalIndexManager:
 
                 # A. AST Symbols & Relationships
                 for sym in item["symbols"]:
+                    current_new_sym_ids.add(sym.id)
                     db_conn.execute(
                         """
                         INSERT INTO symbols (
@@ -226,7 +501,25 @@ class IncrementalIndexManager:
 
                 # B. Cross-Boundary Entities & Relationships
                 for ent in item["cb_entities"]:
-                    metadata_json = json.dumps(ent.metadata) if ent.metadata else None
+                    new_meta = ent.metadata if isinstance(ent.metadata, dict) else {}
+                    existing_ent = db_conn.execute(
+                        "SELECT path, scope, metadata_json FROM entities WHERE id = ?",
+                        (ent.id,),
+                    ).fetchone()
+                    if existing_ent is not None:
+                        existing_meta: Dict[str, Any] = {}
+                        if existing_ent["metadata_json"]:
+                            try:
+                                loaded = json.loads(existing_ent["metadata_json"])
+                                if isinstance(loaded, dict):
+                                    existing_meta = loaded
+                            except Exception:
+                                existing_meta = {}
+                        if existing_meta.get("is_definition") is True and new_meta.get("is_definition") is not True:
+                            # Preserve authoritative schema/backend definition over client-side placeholder
+                            continue
+
+                    metadata_json = json.dumps(new_meta) if new_meta else None
                     db_conn.execute(
                         """
                         INSERT INTO entities (id, entity_type, name, path, scope, metadata_json)
@@ -234,14 +527,15 @@ class IncrementalIndexManager:
                         ON CONFLICT(id) DO UPDATE SET
                             entity_type = excluded.entity_type,
                             name = excluded.name,
-                            path = excluded.path,
-                            metadata_json = excluded.metadata_json;
+                            path = COALESCE(excluded.path, entities.path),
+                            scope = COALESCE(excluded.scope, entities.scope),
+                            metadata_json = COALESCE(excluded.metadata_json, entities.metadata_json);
                         """,
                         (ent.id, ent.entity_type.value, ent.name, ent.path, ent.scope, metadata_json),
                     )
                     meta_vals = []
-                    if getattr(ent, "metadata", None) and isinstance(ent.metadata, dict):
-                        for mk, mv in ent.metadata.items():
+                    if new_meta:
+                        for mk, mv in new_meta.items():
                             meta_vals.append(f"{mk} {mv}")
                     meta_str = " ".join(meta_vals)
                     content_str = f"{ent.name} {ent.id} {ent.path or ''} {ent.entity_type.value} {meta_str}".strip()
@@ -273,7 +567,21 @@ class IncrementalIndexManager:
                         ),
                     )
 
-            # 3. Store seeded features and relationships
+            # 3. Store seeded features and prune retired FEAT-* rows
+            active_feature_ids = {f.id for f in features}
+            existing_feat_rows = db_conn.execute("SELECT id FROM features").fetchall()
+            retired_feature_ids = [
+                r["id"]
+                for r in existing_feat_rows
+                if r["id"].startswith("FEAT-") and r["id"] not in active_feature_ids
+            ]
+            if retired_feature_ids:
+                self._delete_by_ids(db_conn, "features", "id", retired_feature_ids)
+                self._delete_by_ids(db_conn, "fts_entities", "entity_id", retired_feature_ids)
+                self._delete_by_ids(db_conn, "entity_embeddings", "entity_id", retired_feature_ids)
+                self._delete_by_ids(db_conn, "relationships", "source_id", retired_feature_ids)
+                self._delete_by_ids(db_conn, "relationships", "target_id", retired_feature_ids)
+
             features_indexed = 0
             for f in features:
                 routes_json = json.dumps(f.route_paths)
@@ -329,6 +637,15 @@ class IncrementalIndexManager:
                     ),
                 )
 
+            # Reset CALLS edges pointing to symbols removed in this update back to call_target:<name>
+            truly_removed_syms = sorted(removed_sym_ids - current_new_sym_ids)
+            for rsym_id in truly_removed_syms:
+                raw_sym_name = rsym_id.split(":")[-1]
+                db_conn.execute(
+                    "UPDATE relationships SET target_id = ?, confidence = ? WHERE rel_type = 'CALLS' AND target_id = ?",
+                    (f"call_target:{raw_sym_name}", ConfidenceStatus.UNRESOLVED.value, rsym_id),
+                )
+
             # -------------------------------------------------------------
             # Bug #3: Symbol Linker Pass
             # Resolve call_target:* and test_target:* into concrete sym:.../file:... IDs
@@ -359,12 +676,13 @@ class IncrementalIndexManager:
                     continue
 
                 sym_matches = db_conn.execute(
-                    "SELECT id, file_path, name, scope FROM symbols WHERE name = ?",
+                    "SELECT id, file_path, name, scope FROM symbols WHERE name = ? ORDER BY file_path",
                     (call_name,),
                 ).fetchall()
 
                 if sym_matches:
                     caller_file = row["evidence_location"].split(":")[0] if row["evidence_location"] else ""
+                    caller_pkg = detect_package_scope(caller_file, repo_root=self.config.repo_root) if caller_file else DEFAULT_PACKAGE_SCOPE
                     same_file_matches = [s for s in sym_matches if s["file_path"] == caller_file]
                     if same_file_matches:
                         chosen = same_file_matches[0]
@@ -385,11 +703,19 @@ class IncrementalIndexManager:
                         if matched_by_import:
                             chosen = matched_by_import
                             conf = ConfidenceStatus.VERIFIED.value
-                        elif len(sym_matches) == 1:
-                            chosen = sym_matches[0]
-                            conf = ConfidenceStatus.INFERRED.value
                         else:
-                            continue
+                            same_pkg_matches = [
+                                s for s in sym_matches
+                                if detect_package_scope(s["file_path"], repo_root=self.config.repo_root) == caller_pkg
+                            ]
+                            if len(same_pkg_matches) == 1:
+                                chosen = same_pkg_matches[0]
+                                conf = ConfidenceStatus.INFERRED.value
+                            elif len(sym_matches) == 1:
+                                chosen = sym_matches[0]
+                                conf = ConfidenceStatus.INFERRED.value
+                            else:
+                                continue
 
                     db_conn.execute(
                         "UPDATE relationships SET target_id = ?, confidence = ? WHERE id = ?",
@@ -397,13 +723,19 @@ class IncrementalIndexManager:
                     )
 
             # Resolve relative and package module imports to direct file targets
+            known_files_set = set(all_rel_paths)
             module_imports = db_conn.execute(
                 "SELECT id, source_id, target_id FROM relationships WHERE rel_type = 'IMPORTS' AND target_id LIKE 'module:%'"
             ).fetchall()
             for row in module_imports:
                 raw_mod = row["target_id"][len("module:"):]
                 caller_file = row["source_id"][len("file:"):] if row["source_id"].startswith("file:") else ""
-                resolved = CodeParser.resolve_import_target(caller_file, raw_mod)
+                resolved = CodeParser.resolve_import_target(
+                    caller_file,
+                    raw_mod,
+                    repo_root=self.config.repo_root,
+                    known_files=known_files_set,
+                )
                 if resolved.startswith("file:"):
                     db_conn.execute(
                         "UPDATE relationships SET target_id = ?, confidence = ? WHERE id = ?",
@@ -436,12 +768,37 @@ class IncrementalIndexManager:
                             (feat_rows[0]["id"], ConfidenceStatus.INFERRED.value, row["id"]),
                         )
 
+            # 4. Order-independent post-parse cross-boundary ownership linker pass
+            ownership_links_updated = self._link_cross_boundary_ownership(db_conn)
+
+            # 5. Persist and bump index_generation on any index mutation (or first initialization)
+            has_gen_row = (
+                db_conn.execute(
+                    "SELECT 1 FROM metadata WHERE key = 'index_generation' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            mutated = bool(
+                added_or_modified
+                or deleted_paths
+                or retired_feature_ids
+                or ownership_links_updated
+                or not has_gen_row
+            )
+            if mutated:
+                index_generation = self._bump_index_generation_conn(db_conn)
+            else:
+                index_generation = read_index_generation_from_conn(db_conn)
+
             return {
                 "scanned_total": len(scanned_files),
                 "added_or_modified": len(added_or_modified),
                 "deleted": len(deleted_paths),
                 "symbols_indexed": symbols_indexed,
                 "features_indexed": features_indexed,
+                "features_retired": len(retired_feature_ids),
+                "ownership_links_updated": ownership_links_updated,
+                "index_generation": index_generation,
             }
 
         res = self.writer_queue.execute_write(_atomic_update)
@@ -477,7 +834,10 @@ class IncrementalIndexManager:
                     "content": f"{f.name} {' '.join(f.route_paths)} {f_meta}".strip(),
                 })
 
-            if entities_to_embed:
+            if entities_to_embed and (added_or_modified or deleted_paths or res.get("features_retired", 0) > 0):
                 self.semantic_retriever.index_entities(entities_to_embed)
+
+        if added_or_modified or deleted_paths or res.get("features_retired", 0) > 0:
+            self.semantic_retriever.invalidate_cache()
 
         return res

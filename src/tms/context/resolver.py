@@ -71,6 +71,17 @@ class TaskContextResolver:
             semantic_identity_manager=self.semantic_identity_manager,
         )
 
+    def invalidate_caches(self) -> None:
+        """Clear in-memory caches across graph traversal, semantic retrieval, vocabulary, and RRF."""
+        if hasattr(self.traversal_engine, "invalidate_cache"):
+            self.traversal_engine.invalidate_cache()
+        if hasattr(self.semantic_retriever, "invalidate_cache"):
+            self.semantic_retriever.invalidate_cache()
+        if hasattr(self.vocabulary_manager, "invalidate_cache"):
+            self.vocabulary_manager.invalidate_cache()
+        if hasattr(self.rrf, "invalidate_cache"):
+            self.rrf.invalidate_cache()
+
     def resolve_task_context(
         self,
         task_query: str,

@@ -21,9 +21,69 @@ from tms.storage.database import DatabaseManager
 class ContextAssembler:
     """Assembles structured task context payload under token budget constraints."""
 
+    ESSENTIAL_REL_TYPES = frozenset({
+        "READS_TABLE",
+        "WRITES_TABLE",
+        "USES_RPC",
+        "CONSTRAINED_BY",
+        "CALLS_API",
+        "EXPOSES_ENDPOINT",
+        "MIGRATES",
+        "CHANGED_BY",
+        "GENERATED_FROM",
+        "FOREIGN_KEY_TO",
+        "HANDLES_ROUTE",
+        "DEFINES_ENDPOINT",
+    })
+
+    REL_PRIORITY = {
+        "READS_TABLE": 10,
+        "WRITES_TABLE": 10,
+        "USES_RPC": 10,
+        "CONSTRAINED_BY": 10,
+        "CALLS_API": 10,
+        "EXPOSES_ENDPOINT": 10,
+        "MIGRATES": 9,
+        "CHANGED_BY": 9,
+        "GENERATED_FROM": 9,
+        "FOREIGN_KEY_TO": 9,
+        "HANDLES_ROUTE": 8,
+        "DEFINES_ENDPOINT": 8,
+        "ROUTES_TO": 7,
+        "INVOKES_SERVICE": 7,
+        "CALLS": 5,
+        "REFERENCES": 4,
+        "IMPLEMENTS": 4,
+        "EXTENDS": 4,
+        "IMPORTS": 2,
+        "CONTAINS": 1,
+    }
+
+    _DEPENDENCY_CALL_RE = re.compile(
+        r"(\.from\s*\(|\.rpc\s*\(|\bfetch\s*\(|\baxios\b|\bhttp\b|\bdio\b|\bsqlx\b|\bdiesel\b|/api/)",
+        re.IGNORECASE,
+    )
+
     def __init__(self, db_manager: DatabaseManager, budget_manager: TokenBudgetManager):
         self.db_manager = db_manager
         self.budget_manager = budget_manager
+
+    @staticmethod
+    def _detect_pkg_scope(file_path: str, repo_root: Optional[Path] = None) -> str:
+        """Detect full package scope using tms.analyzer.ownership when available."""
+        if not file_path:
+            return "root"
+        try:
+            from tms.analyzer.ownership import detect_package_scope
+            return detect_package_scope(file_path, repo_root=repo_root)
+        except Exception:
+            norm = file_path.replace("\\", "/").strip().lstrip("./")
+            parts = [p for p in norm.split("/") if p]
+            if len(parts) >= 2 and parts[0] in ("packages", "apps", "services", "libs", "crates", "subprojects", "modules"):
+                return f"{parts[0]}/{parts[1]}"
+            if len(parts) >= 2:
+                return parts[0]
+            return "root"
 
     @staticmethod
     def _get_feature_scope(file_path: str) -> str:
@@ -95,16 +155,66 @@ class ContextAssembler:
 
         return "other"
 
-    @staticmethod
-    def _compress_source_code(source: str, max_lines: int = 35, file_path: str = "") -> str:
-        """Compress oversized source code into signature, docstring, and primary lines with summary comment."""
+    @classmethod
+    def _compress_source_code(
+        cls,
+        source: str,
+        max_lines: int = 35,
+        file_path: str = "",
+        preserved_terms: Optional[Set[str]] = None,
+    ) -> str:
+        """Compress oversized source code while preserving signature/head and dependency call sites."""
         raw_lines = [l for l in source.splitlines() if not ("[trimmed" in l and "to optimize token density]" in l)]
         if len(raw_lines) <= max_lines:
             return source
-        head = raw_lines[:max_lines]
-        trimmed_count = len(raw_lines) - max_lines
+
         comment_prefix = "#" if file_path.endswith((".py", ".sh", ".yaml", ".yml", ".toml")) else "//"
-        return "\n".join(head) + f"\n    {comment_prefix} ... [trimmed {trimmed_count} lines to optimize token density]"
+        clean_terms = {t.lower() for t in (preserved_terms or set()) if t and len(t) >= 3}
+
+        def _line_priority(line: str) -> int:
+            if cls._DEPENDENCY_CALL_RE.search(line):
+                return 2
+            if clean_terms:
+                low = line.lower()
+                for term in clean_terms:
+                    if term in low:
+                        return 1
+            return 0
+
+        min_head = max(2, min(max_lines // 2, 6))
+        tail_scored: List[Tuple[int, int]] = []
+        for idx in range(min_head, len(raw_lines)):
+            prio = _line_priority(raw_lines[idx])
+            if prio > 0:
+                tail_scored.append((idx, prio))
+
+        # Only activate call-site preservation when dependency/entity lines exist past max_lines
+        has_tail_calls_beyond_head = any(idx >= max_lines for idx, _ in tail_scored)
+        if not has_tail_calls_beyond_head:
+            head = raw_lines[:max_lines]
+            trimmed_count = len(raw_lines) - max_lines
+            return "\n".join(head) + f"\n    {comment_prefix} ... [trimmed {trimmed_count} lines to optimize token density]"
+
+        max_tail = max(1, max_lines - min_head)
+        # Prioritize explicit dependency calls (prio=2) then entity/table/api term matches (prio=1)
+        ranked_tail = sorted(tail_scored, key=lambda item: (-item[1], item[0]))[:max_tail]
+        selected_tail_indices = sorted(idx for idx, _ in ranked_tail)
+        head_count = max(min_head, max_lines - len(selected_tail_indices))
+        selected_tail_indices = [idx for idx in selected_tail_indices if idx >= head_count]
+
+        out_lines: List[str] = list(raw_lines[:head_count])
+        last_emitted = head_count - 1
+        for idx in selected_tail_indices:
+            if idx > last_emitted + 1:
+                gap = idx - (last_emitted + 1)
+                out_lines.append(f"    {comment_prefix} ... [trimmed {gap} lines to optimize token density]")
+            out_lines.append(raw_lines[idx])
+            last_emitted = idx
+
+        if last_emitted < len(raw_lines) - 1:
+            rem = (len(raw_lines) - 1) - last_emitted
+            out_lines.append(f"    {comment_prefix} ... [trimmed {rem} lines to optimize token density]")
+        return "\n".join(out_lines)
 
     @staticmethod
     def _extract_symbol_source_with_context(
@@ -369,14 +479,28 @@ class ContextAssembler:
             cur_tests_tokens = 0
             repo_root = getattr(self.db_manager.config, "repo_root", None)
 
-            # Allow symbols to consume unused budget headroom while reserving headroom for features, rels, tests
-            reserved_tokens = (budget.features_budget // 3) + (budget.relationships_budget // 3) + (budget.tests_budget // 3)
-            effective_symbols_budget = max(budget.symbols_budget, budget.total_budget - reserved_tokens)
+            # Enforce non-cannibalizable reserved relationship floor while reclaiming unused headroom
+            rel_floor = self.budget_manager.reserved_relationship_floor(budget)
+            effective_symbols_budget = self.budget_manager.effective_symbols_budget(
+                budget,
+                used_features_tokens=cur_features_tokens,
+                used_tests_tokens=cur_tests_tokens,
+            )
+
+            def _protected_sym_budget() -> int:
+                if budget.symbols_budget > budget.total_budget:
+                    return budget.symbols_budget
+                return max(
+                    min(budget.symbols_budget, max(0, budget.total_budget - cur_features_tokens)),
+                    max(0, budget.total_budget - cur_features_tokens - rel_floor),
+                )
 
             top_rrf = max((c.get("rrf_score", 0.0) for c in fused_candidates), default=0.0)
             score_cutoff = 0.12 * top_rrf if top_rrf > 0 else 0.0
 
             file_counts: Dict[str, int] = defaultdict(int)
+            col_file_counts: Dict[str, int] = defaultdict(int)
+            schema_file_counts: Dict[str, int] = defaultdict(int)
             distinct_code_files: Set[str] = set()
             if budget.total_budget <= 1400:
                 MAX_FILES = 5
@@ -387,7 +511,71 @@ class ContextAssembler:
             else:
                 MAX_FILES = 14
             MAX_SYMBOLS_PER_FILE = 2
+            MAX_SCHEMA_ENTITIES_PER_FILE = 6
             prev_selected_score = top_rrf
+
+            ev_map: Dict[int, Dict[str, Any]] = {}
+            omitted_dependencies: List[Dict[str, Any]] = []
+            omitted_dep_keys: Set[Tuple[str, ...]] = set()
+            uncertainty_seen: Set[str] = set()
+
+            def _add_uncertainty(msg: str) -> None:
+                if msg and msg not in uncertainty_seen:
+                    uncertainty_seen.add(msg)
+                    uncertainties.append(msg)
+
+            def _rebuild_source_evidence() -> None:
+                source_evidence[:] = [ev_map[id(e)] for e in selected_entities if id(e) in ev_map]
+
+            def _append_entity(ent_item: Dict[str, Any], ev_dict: Dict[str, Any], insert_idx: Optional[int] = None) -> None:
+                ev_map[id(ent_item)] = ev_dict
+                if insert_idx is not None and 0 <= insert_idx <= len(selected_entities):
+                    selected_entities.insert(insert_idx, ent_item)
+                else:
+                    selected_entities.append(ent_item)
+                _rebuild_source_evidence()
+
+            def _record_omitted_entity(
+                ent_id: str,
+                name: Optional[str] = None,
+                file_path: Optional[str] = None,
+                reason: str = "token_budget_exceeded",
+            ) -> None:
+                if not ent_id:
+                    return
+                key = ("entity", ent_id)
+                if key in omitted_dep_keys:
+                    return
+                omitted_dep_keys.add(key)
+                omitted_dependencies.append({
+                    "kind": "entity",
+                    "entity_id": ent_id,
+                    "name": name or ent_id,
+                    "file_path": file_path,
+                    "reason": reason,
+                    "follow_up": f"query(query_type='neighbors', target_id='{ent_id}')",
+                })
+
+            def _record_omitted_rel(
+                source_id: str,
+                rel_type: str,
+                target_id: str,
+                reason: str = "token_budget_exceeded",
+            ) -> None:
+                key = ("relationship", source_id, rel_type, target_id)
+                if key in omitted_dep_keys:
+                    return
+                omitted_dep_keys.add(key)
+                target = target_id or source_id
+                omitted_dependencies.append({
+                    "kind": "relationship",
+                    "source": source_id,
+                    "target": target_id,
+                    "rel_type": rel_type,
+                    "reason": reason,
+                    "follow_up": f"query(query_type='neighbors', target_id='{target}')",
+                })
+
             def _norm_root(t: str) -> str:
                 return re.sub(r"(ivity|ions|ion|ative|itive|able|ible|ed|ing|s)$", "", t.lower())
 
@@ -406,6 +594,36 @@ class ContextAssembler:
             q_roots = {_norm_root(t) for t in q_tokens if len(_norm_root(t)) >= 3} | {t.rstrip("s") for t in q_tokens if len(t) >= 3} | q_tokens
             substantive_q_tokens = {t for t in q_tokens if len(t) >= 3 and t not in STOPWORDS}
             feature_counts: Dict[str, int] = defaultdict(int)
+
+            def _extract_bare_term(eid_or_name: str) -> List[str]:
+                terms: List[str] = []
+                if not eid_or_name:
+                    return terms
+                if eid_or_name.startswith(("table:", "rpc:", "policy:", "api:", "col:")):
+                    tail = eid_or_name.split(":", 1)[-1]
+                    terms.append(tail)
+                    if ":" in tail:
+                        terms.append(tail.split(":")[-1])
+                    if "." in tail:
+                        terms.append(tail.split(".")[-1])
+                else:
+                    terms.append(eid_or_name)
+                return [t for t in terms if len(t) >= 3]
+
+            def _collect_preserved_terms(extra_rels: Optional[List[Dict[str, Any]]] = None) -> Set[str]:
+                terms: Set[str] = set()
+                for e in selected_entities:
+                    for fld in ("name", "entity_id"):
+                        for t in _extract_bare_term(str(e.get(fld) or "")):
+                            terms.add(t)
+                for r in (extra_rels or relationships):
+                    for fld in ("source", "target"):
+                        for t in _extract_bare_term(str(r.get(fld) or "")):
+                            terms.add(t)
+                for t in substantive_q_tokens:
+                    if len(t) >= 4:
+                        terms.add(t)
+                return terms
 
             def _check_uncovered(cand_path_str: str, cand_name_str: str) -> bool:
                 if not substantive_q_tokens:
@@ -450,28 +668,33 @@ class ContextAssembler:
 
             enable_knapsack = getattr(getattr(self.db_manager, "config", None), "enable_knapsack_assembly", True)
 
+            def _compress_entity_step(target_ent: Dict[str, Any], p_terms: Optional[Set[str]] = None) -> None:
+                fp_t = target_ent.get("file_path", "")
+                if target_ent.get("code_stage", 0) < 1:
+                    target_ent["source_code"] = self._compress_source_code(
+                        target_ent["source_code"], max_lines=35, file_path=fp_t, preserved_terms=p_terms
+                    )
+                    target_ent["code_stage"] = 1
+                elif target_ent.get("code_stage", 0) < 2:
+                    target_ent["source_code"] = self._compress_source_code(
+                        target_ent["source_code"], max_lines=18, file_path=fp_t, preserved_terms=p_terms
+                    )
+                    target_ent["code_stage"] = 2
+                else:
+                    del target_ent["source_code"]
+                    target_ent.pop("code_stage", None)
+
             def _make_headroom(needed_cost: int, max_budget: int) -> None:
                 nonlocal cur_symbols_tokens
                 if not (enable_knapsack and not compact):
                     return
+                p_terms = _collect_preserved_terms()
                 while cur_symbols_tokens + needed_cost > max_budget and any("source_code" in e for e in selected_entities):
                     cands_with_code = [e for e in selected_entities if "source_code" in e]
                     non_rel = [e for e in cands_with_code if not _is_file_query_relevant(e.get("file_path", ""))]
                     target_ent = non_rel[0] if non_rel else cands_with_code[-1]
                     old_c = self.budget_manager.estimate_tokens(json.dumps(target_ent))
-                    if target_ent.get("code_stage", 0) < 1:
-                        target_ent["source_code"] = self._compress_source_code(
-                            target_ent["source_code"], max_lines=35, file_path=target_ent.get("file_path", "")
-                        )
-                        target_ent["code_stage"] = 1
-                    elif target_ent.get("code_stage", 0) < 2:
-                        target_ent["source_code"] = self._compress_source_code(
-                            target_ent["source_code"], max_lines=18, file_path=target_ent.get("file_path", "")
-                        )
-                        target_ent["code_stage"] = 2
-                    else:
-                        del target_ent["source_code"]
-                        target_ent.pop("code_stage", None)
+                    _compress_entity_step(target_ent, p_terms)
                     new_c = self.budget_manager.estimate_tokens(json.dumps(target_ent))
                     cur_symbols_tokens -= max(0, old_c - new_c)
 
@@ -614,114 +837,89 @@ class ContextAssembler:
 
                             cost = self.budget_manager.estimate_tokens(json.dumps(ent_item))
                             rem_sym_budget = effective_symbols_budget - cur_symbols_tokens
+                            p_terms = _collect_preserved_terms()
 
                             # Knapsack Adaptive Compression: If full body is large (> 300 tokens) and consumes
                             # more than 40% of remaining symbols budget, or exceeds symbols budget entirely,
-                            # compress down to signature + top lines to avoid starving companion files.
+                            # compress down to signature + dependency call sites to avoid starving companion files.
                             if enable_knapsack and not compact and "source_code" in ent_item:
                                 if cost > 300 and (cost > 0.40 * rem_sym_budget or cur_symbols_tokens + cost > effective_symbols_budget):
                                     ent_item["source_code"] = self._compress_source_code(
-                                        ent_item["source_code"], max_lines=35, file_path=sym_row["file_path"]
+                                        ent_item["source_code"], max_lines=35, file_path=sym_row["file_path"], preserved_terms=p_terms
                                     )
                                     ent_item["code_stage"] = 1
                                     cost = self.budget_manager.estimate_tokens(json.dumps(ent_item))
 
-                            # For query-relevant or learned candidates, allow consuming available total budget headroom
-                            cand_sym_budget = (budget.total_budget - cur_features_tokens) if protect_cand else effective_symbols_budget
+                            # For query-relevant or learned candidates, allow consuming non-relationship headroom
+                            cand_sym_budget = _protected_sym_budget() if protect_cand else effective_symbols_budget
 
                             # Dynamic knapsack compression: if protected candidate needs headroom, compress earlier entities with source code
                             if protect_cand and cur_symbols_tokens + cost > cand_sym_budget:
                                 _make_headroom(cost, cand_sym_budget)
 
+                            ev_dict = {
+                                "symbol": sym_row["name"],
+                                "location": f"{sym_row['file_path']}:{sym_row['start_line']}",
+                                "signature": sym_row["signature"],
+                            }
+
                             if cur_symbols_tokens + cost <= cand_sym_budget:
-                                selected_entities.append(ent_item)
+                                _append_entity(ent_item, ev_dict)
                                 distinct_code_files.add(fp)
                                 file_counts[fp] += 1
                                 feature_counts[self._get_feature_scope(fp)] += 1
                                 prev_selected_score = cand_score
-                                source_evidence.append({
-                                    "symbol": sym_row["name"],
-                                    "location": f"{sym_row['file_path']}:{sym_row['start_line']}",
-                                    "signature": sym_row["signature"],
-                                })
                                 cur_symbols_tokens += cost
                             elif not compact and "source_code" in ent_item:
-                                # First fallback in knapsack mode: try secondary compression (top 18 lines)
+                                # First fallback in knapsack mode: try secondary compression (18 lines + call sites)
                                 if enable_knapsack:
                                     comp_code = self._compress_source_code(
-                                        ent_item["source_code"], max_lines=18, file_path=sym_row["file_path"]
+                                        ent_item["source_code"], max_lines=18, file_path=sym_row["file_path"], preserved_terms=p_terms
                                     )
                                     ent_item["source_code"] = comp_code
                                     ent_item["code_stage"] = 2
                                     comp_cost = self.budget_manager.estimate_tokens(json.dumps(ent_item))
                                     if cur_symbols_tokens + comp_cost <= cand_sym_budget:
-                                        selected_entities.append(ent_item)
+                                        _append_entity(ent_item, ev_dict)
                                         distinct_code_files.add(fp)
                                         file_counts[fp] += 1
                                         feature_counts[self._get_feature_scope(fp)] += 1
                                         prev_selected_score = cand_score
-                                        source_evidence.append({
-                                            "symbol": sym_row["name"],
-                                            "location": f"{sym_row['file_path']}:{sym_row['start_line']}",
-                                            "signature": sym_row["signature"],
-                                        })
                                         cur_symbols_tokens += comp_cost
                                         continue
 
                                 # Fallback without source_code if full body still exceeded budget
                                 del ent_item["source_code"]
+                                ent_item.pop("code_stage", None)
                                 compact_cost = self.budget_manager.estimate_tokens(json.dumps(ent_item))
                                 if protect_cand and cur_symbols_tokens + compact_cost > cand_sym_budget and enable_knapsack:
-                                    while cur_symbols_tokens + compact_cost > cand_sym_budget and any("source_code" in e for e in selected_entities):
-                                        cands_with_code = [e for e in selected_entities if "source_code" in e]
-                                        non_rel = [e for e in cands_with_code if not _is_file_query_relevant(e.get("file_path", ""))]
-                                        target_ent = non_rel[0] if non_rel else cands_with_code[-1]
-                                        old_c = self.budget_manager.estimate_tokens(json.dumps(target_ent))
-                                        if target_ent.get("code_stage", 0) < 1:
-                                            target_ent["source_code"] = self._compress_source_code(
-                                                target_ent["source_code"], max_lines=35, file_path=target_ent.get("file_path", "")
-                                            )
-                                            target_ent["code_stage"] = 1
-                                        elif target_ent.get("code_stage", 0) < 2:
-                                            target_ent["source_code"] = self._compress_source_code(
-                                                target_ent["source_code"], max_lines=18, file_path=target_ent.get("file_path", "")
-                                            )
-                                            target_ent["code_stage"] = 2
-                                        else:
-                                            del target_ent["source_code"]
-                                            target_ent.pop("code_stage", None)
-                                        new_c = self.budget_manager.estimate_tokens(json.dumps(target_ent))
-                                        cur_symbols_tokens -= max(0, old_c - new_c)
+                                    _make_headroom(compact_cost, cand_sym_budget)
 
                                 if cur_symbols_tokens + compact_cost <= cand_sym_budget or not selected_entities:
-                                    selected_entities.append(ent_item)
+                                    _append_entity(ent_item, ev_dict)
                                     distinct_code_files.add(fp)
                                     file_counts[fp] += 1
                                     feature_counts[self._get_feature_scope(fp)] += 1
                                     prev_selected_score = cand_score
-                                    source_evidence.append({
-                                        "symbol": sym_row["name"],
-                                        "location": f"{sym_row['file_path']}:{sym_row['start_line']}",
-                                        "signature": sym_row["signature"],
-                                    })
                                     cur_symbols_tokens += compact_cost
+                                elif protect_cand:
+                                    _record_omitted_entity(sym_row["id"], name=sym_row["name"], file_path=sym_row["file_path"])
                             elif not selected_entities:
                                 # Ensure at least one entity is included
-                                selected_entities.append(ent_item)
+                                _append_entity(ent_item, ev_dict)
                                 distinct_code_files.add(fp)
                                 file_counts[fp] += 1
                                 feature_counts[self._get_feature_scope(fp)] += 1
                                 prev_selected_score = cand_score
-                                source_evidence.append({
-                                    "symbol": sym_row["name"],
-                                    "location": f"{sym_row['file_path']}:{sym_row['start_line']}",
-                                    "signature": sym_row["signature"],
-                                })
                                 cur_symbols_tokens += cost
+                            elif protect_cand:
+                                _record_omitted_entity(sym_row["id"], name=sym_row["name"], file_path=sym_row["file_path"])
 
                     elif eid.startswith(("table:", "rpc:", "policy:", "api:", "col:")):
                         if any(e.get("entity_id") == eid for e in selected_entities):
                             continue
+                        is_col = eid.startswith("col:")
+                        is_primary_schema = not is_col
                         has_learned_boost = cand.get("learned_boost", 0.0) > 0
                         ent_row = conn.execute(
                             "SELECT id, entity_type, name, path, scope, metadata_json FROM entities WHERE id = ?",
@@ -732,19 +930,24 @@ class ContextAssembler:
                             if raw_path and self._is_universal_test_file(raw_path):
                                 continue
                             is_raw_rel = _is_file_query_relevant(raw_path) if raw_path else False
-                            protect_cand = has_learned_boost or is_raw_rel or _check_uncovered(raw_path, ent_row["name"])
-                            if selected_entities and cand_score < score_cutoff and not protect_cand:
+                            is_pathway = bool(cand.get("pathway_boost") or cand.get("pathway_injected"))
+                            protect_cand = has_learned_boost or is_pathway or is_raw_rel or _check_uncovered(raw_path, ent_row["name"])
+                            if selected_entities and cand_score < score_cutoff and not protect_cand and not is_primary_schema:
                                 continue
-                            if len(distinct_code_files) >= 5 and not protect_cand:
+                            if len(distinct_code_files) >= 5 and not protect_cand and not is_primary_schema:
                                 if cand_score < 0.25 * top_rrf or (prev_selected_score > 0 and (cand_score / prev_selected_score) < 0.35):
                                     continue
                             if raw_path:
-                                is_raw_rel = _is_file_query_relevant(raw_path)
-                                if len(distinct_code_files) >= max_files and raw_path not in distinct_code_files and not (has_learned_boost or (max_files > 5 and is_raw_rel)):
+                                if len(distinct_code_files) >= max_files and raw_path not in distinct_code_files and not (has_learned_boost or (max_files > 5 and is_raw_rel) or is_primary_schema):
                                     continue
-                                if file_counts[raw_path] >= MAX_SYMBOLS_PER_FILE:
-                                    continue
-                                if max_files <= 5 and not protect_cand and raw_path not in distinct_code_files:
+                                # Prevent col: entities from crowding out table:/policy:/rpc:/api: in .sql files
+                                if is_col:
+                                    if col_file_counts[raw_path] >= 2:
+                                        continue
+                                else:
+                                    if schema_file_counts[raw_path] >= MAX_SCHEMA_ENTITIES_PER_FILE:
+                                        continue
+                                if max_files <= 5 and not protect_cand and not is_primary_schema and raw_path not in distinct_code_files:
                                     f_scope = self._get_feature_scope(raw_path)
                                     if feature_counts[f_scope] >= 2 and len(distinct_code_files) < max_files:
                                         continue
@@ -757,20 +960,28 @@ class ContextAssembler:
                                 "metadata": meta,
                             }
                             cost = self.budget_manager.estimate_tokens(json.dumps(ent_item))
-                            if cur_symbols_tokens + cost <= effective_symbols_budget or not selected_entities:
-                                selected_entities.append(ent_item)
-                                cur_symbols_tokens += cost
-                                prev_selected_score = cand_score
-                                if raw_path:
-                                    distinct_code_files.add(raw_path)
-                                    file_counts[raw_path] += 1
-                                    feature_counts[self._get_feature_scope(raw_path)] += 1
-                                source_evidence.append({
+                            cand_sym_budget = _protected_sym_budget() if (protect_cand or is_primary_schema) else effective_symbols_budget
+                            if (protect_cand or is_primary_schema) and cur_symbols_tokens + cost > cand_sym_budget:
+                                _make_headroom(cost, cand_sym_budget)
+                            if cur_symbols_tokens + cost <= cand_sym_budget or not selected_entities:
+                                ev_dict = {
                                     "entity": ent_row["name"],
                                     "type": ent_row["entity_type"],
                                     "location": ent_row["path"],
                                     "metadata": meta,
-                                })
+                                }
+                                _append_entity(ent_item, ev_dict)
+                                cur_symbols_tokens += cost
+                                prev_selected_score = cand_score
+                                if raw_path:
+                                    distinct_code_files.add(raw_path)
+                                    if is_col:
+                                        col_file_counts[raw_path] += 1
+                                    else:
+                                        schema_file_counts[raw_path] += 1
+                                    feature_counts[self._get_feature_scope(raw_path)] += 1
+                            elif is_primary_schema or protect_cand:
+                                _record_omitted_entity(ent_row["id"], name=ent_row["name"], file_path=ent_row["path"])
 
                     elif eid.startswith("file:"):
                         has_learned_boost = cand.get("learned_boost", 0.0) > 0
@@ -885,24 +1096,26 @@ class ContextAssembler:
                         if cand.get("channels"):
                             ent_item["channels"] = cand["channels"]
                         cost = self.budget_manager.estimate_tokens(json.dumps(ent_item))
-                        cand_sym_budget = (budget.total_budget - cur_features_tokens) if protect_cand else effective_symbols_budget
+                        cand_sym_budget = _protected_sym_budget() if protect_cand else effective_symbols_budget
 
                         # Dynamic knapsack compression: if protected candidate needs headroom, compress earlier entities with source code
                         if protect_cand and cur_symbols_tokens + cost > cand_sym_budget:
                             _make_headroom(cost, cand_sym_budget)
 
                         if cur_symbols_tokens + cost <= cand_sym_budget or not selected_entities:
-                            selected_entities.append(ent_item)
+                            ev_dict = {
+                                "entity": ent_item["name"],
+                                "type": ent_item.get("kind") or "File",
+                                "location": raw_path,
+                            }
+                            _append_entity(ent_item, ev_dict)
                             cur_symbols_tokens += cost
                             distinct_code_files.add(raw_path)
                             file_counts[raw_path] += 1
                             feature_counts[self._get_feature_scope(raw_path)] += 1
                             prev_selected_score = cand_score
-                            source_evidence.append({
-                                "entity": ent_item["name"],
-                                "type": ent_item.get("kind") or "File",
-                                "location": raw_path,
-                            })
+                        elif protect_cand:
+                            _record_omitted_entity(ent_item.get("symbol_id") or eid, name=ent_item["name"], file_path=raw_path)
 
             # Phase 1: Ingest primary seed candidates (Direct Evidence First, up to MAX_FILES)
             PRIMARY_SEED_MAX = MAX_FILES
@@ -942,10 +1155,12 @@ class ContextAssembler:
                             cost = self.budget_manager.estimate_tokens(json.dumps(parent_item))
                             if cur_symbols_tokens + cost <= budget.symbols_budget:
                                 first_child_idx = next((i for i, e in enumerate(selected_entities) if e.get("file_path") == fp), -1)
-                                if first_child_idx >= 0:
-                                    selected_entities.insert(first_child_idx, parent_item)
-                                else:
-                                    selected_entities.append(parent_item)
+                                ev_dict = {
+                                    "symbol": parent_row["name"],
+                                    "location": f"{parent_row['file_path']}:{parent_row['start_line']}",
+                                    "signature": parent_row["signature"],
+                                }
+                                _append_entity(parent_item, ev_dict, insert_idx=first_child_idx if first_child_idx >= 0 else None)
                                 cur_symbols_tokens += cost
 
             # Step 0: Container Screen Hoisting for Subcomponents / Widgets / Steps / Charts:
@@ -1041,15 +1256,17 @@ class ContextAssembler:
                                     "container_hoisted": True,
                                 }
                                 cost = self.budget_manager.estimate_tokens(json.dumps(comp_item))
-                                cand_sym_budget = budget.total_budget - cur_features_tokens
+                                cand_sym_budget = _protected_sym_budget()
                                 if cur_symbols_tokens + cost > cand_sym_budget:
                                     _make_headroom(cost, cand_sym_budget)
                                 if cur_symbols_tokens + cost <= cand_sym_budget:
                                     seed_idx = next((idx for idx, e in enumerate(selected_entities) if e.get("file_path") == fp), -1)
-                                    if seed_idx >= 0:
-                                        selected_entities.insert(seed_idx, comp_item)
-                                    else:
-                                        selected_entities.append(comp_item)
+                                    ev_dict = {
+                                        "symbol": sym_match["name"],
+                                        "location": f"{sym_match['file_path']}:{sym_match['start_line']}",
+                                        "signature": sym_match["signature"],
+                                    }
+                                    _append_entity(comp_item, ev_dict, insert_idx=seed_idx if seed_idx >= 0 else None)
                                     distinct_code_files.add(top_cand)
                                     file_counts[top_cand] += 1
                                     cur_symbols_tokens += cost
@@ -1136,15 +1353,17 @@ class ContextAssembler:
                                     "layout_child_hoisted": True,
                                 }
                                 cost = self.budget_manager.estimate_tokens(json.dumps(child_item))
-                                cand_sym_budget = budget.total_budget - cur_features_tokens
+                                cand_sym_budget = _protected_sym_budget()
                                 if cur_symbols_tokens + cost > cand_sym_budget:
                                     _make_headroom(cost, cand_sym_budget)
                                 if cur_symbols_tokens + cost <= cand_sym_budget:
                                     layout_idx = next((idx for idx, e in enumerate(selected_entities) if e.get("file_path") == fp), -1)
-                                    if layout_idx >= 0:
-                                        selected_entities.insert(layout_idx + 1, child_item)
-                                    else:
-                                        selected_entities.append(child_item)
+                                    ev_dict = {
+                                        "symbol": sym_match["name"],
+                                        "location": f"{sym_match['file_path']}:{sym_match['start_line']}",
+                                        "signature": sym_match["signature"],
+                                    }
+                                    _append_entity(child_item, ev_dict, insert_idx=(layout_idx + 1) if layout_idx >= 0 else None)
                                     distinct_code_files.add(child_file)
                                     file_counts[child_file] += 1
                                     cur_symbols_tokens += cost
@@ -1302,10 +1521,7 @@ class ContextAssembler:
                             if not has_query_rel and not is_arch_pair and not is_imported:
                                 return 0.0
 
-                            seed_top = parts[0] if parts else ""
-                            c_parts = Path(c_path).parts
-                            c_top = c_parts[0] if c_parts else ""
-                            is_same_pkg = (seed_top == c_top)
+                            is_same_pkg = (self._detect_pkg_scope(fp, repo_root) == self._detect_pkg_scope(c_path, repo_root))
                             is_same_feat = bool(feat_dir and c_path.startswith(f"{feat_dir}/"))
                             has_tab_or_sub_intent = bool(q_tokens & {"tab", "tabs", "step", "steps", "form", "forms", "widget", "widgets", "card", "timeline", "manifest", "approvals"})
                             is_same_dir = bool(parent_dir and c_path.startswith(f"{parent_dir}/"))
@@ -1367,28 +1583,18 @@ class ContextAssembler:
                                         "companion": True,
                                     }
                                 cost = self.budget_manager.estimate_tokens(json.dumps(comp_item))
-                                cand_sym_budget = budget.total_budget - cur_features_tokens
+                                cand_sym_budget = _protected_sym_budget()
                                 if cur_symbols_tokens + cost > cand_sym_budget:
                                     _make_headroom(cost, cand_sym_budget)
                                 if cur_symbols_tokens + cost <= cand_sym_budget:
-                                    c_stem_lower = Path(c_path).stem.lower()
-                                    c_base_sub = re.sub(r"_(controller|provider|service|repository|screen|page|view|state|store|notifier|cubit|bloc|layout)$", "", c_stem_lower)
-                                    is_pair_comp = bool(
-                                        seed_base and len(seed_base) >= 3 and (
-                                            seed_base == c_base_sub
-                                            or c_base_sub.startswith(seed_base)
-                                            or seed_base.startswith(c_base_sub)
-                                        )
-                                    )
-                                    has_query_rel = comp_query_rels.get(c_path, False)
-                                    selected_entities.append(comp_item)
-                                    distinct_code_files.add(c_path)
-                                    file_counts[c_path] += 1
-                                    source_evidence.append({
+                                    ev_dict = {
                                         "symbol": sym_match["name"] if sym_match else Path(c_path).name,
                                         "location": f"{sym_match['file_path']}:{sym_match['start_line']}" if sym_match else c_path,
                                         "signature": sym_match["signature"] if sym_match else "",
-                                    })
+                                    }
+                                    _append_entity(comp_item, ev_dict)
+                                    distinct_code_files.add(c_path)
+                                    file_counts[c_path] += 1
                                     cur_symbols_tokens += cost
                                     companions_added += 1
                     except Exception:
@@ -1548,18 +1754,18 @@ class ContextAssembler:
                                     "companion": True,
                                 }
                             cost = self.budget_manager.estimate_tokens(json.dumps(comp_item))
-                            cand_sym_budget = budget.total_budget - cur_features_tokens
+                            cand_sym_budget = _protected_sym_budget()
                             if cur_symbols_tokens + cost > cand_sym_budget:
                                 _make_headroom(cost, cand_sym_budget)
                             if cur_symbols_tokens + cost <= cand_sym_budget:
-                                selected_entities.append(comp_item)
-                                distinct_code_files.add(comp_file)
-                                file_counts[comp_file] += 1
-                                source_evidence.append({
+                                ev_dict = {
                                     "symbol": sym_match["name"] if sym_match else Path(comp_file).name,
                                     "location": f"{sym_match['file_path']}:{sym_match['start_line']}" if sym_match else comp_file,
                                     "signature": sym_match["signature"] if sym_match else "",
-                                })
+                                }
+                                _append_entity(comp_item, ev_dict)
+                                distinct_code_files.add(comp_file)
+                                file_counts[comp_file] += 1
                                 cur_symbols_tokens += cost
 
                     # General Leaf-Directory Collocation Affinity:
@@ -1578,21 +1784,26 @@ class ContextAssembler:
                             continue
 
                         # Cross-language schema to code bridge:
-                        # Hoist repositories/services that read or write tables migrated in this schema file
+                        # Hoist same-package repositories/services that read or write tables migrated in this schema file
                         if is_migration_dir and len(distinct_code_files) < MAX_FILES:
+                            seed_pkg = self._detect_pkg_scope(fp, repo_root)
                             code_bridge_rows = conn.execute(
                                 """
-                                SELECT DISTINCT r2.source_id FROM relationships r1
+                                SELECT DISTINCT r2.source_id, r2.confidence FROM relationships r1
                                 JOIN relationships r2 ON r1.target_id = r2.target_id
-                                WHERE r1.source_id = ? AND r1.rel_type IN ('CONTAINS', 'MIGRATES')
+                                WHERE r1.source_id = ? AND r1.rel_type IN ('CONTAINS', 'MIGRATES', 'CHANGED_BY')
                                   AND r2.rel_type IN ('READS_TABLE', 'WRITES_TABLE')
                                   AND r2.source_id LIKE 'file:%'
-                                LIMIT 3
+                                  AND COALESCE(r2.confidence, '') != 'ambiguous'
+                                LIMIT 5
                                 """,
                                 (f"file:{fp}",),
                             ).fetchall()
                             for cb_row in code_bridge_rows:
                                 cb_file = cb_row["source_id"][len("file:"):]
+                                cb_pkg = self._detect_pkg_scope(cb_file, repo_root)
+                                if seed_pkg != "root" and cb_pkg != "root" and seed_pkg != cb_pkg:
+                                    continue
                                 if cb_file not in distinct_code_files and len(distinct_code_files) < MAX_FILES:
                                     sym_m = conn.execute(
                                         """
@@ -1613,9 +1824,22 @@ class ContextAssembler:
                                             "ast_fingerprint": sym_m["ast_fingerprint"][:16],
                                             "schema_bridge": True,
                                         }
-                                        selected_entities.append(cb_item)
-                                        distinct_code_files.add(cb_file)
-                                        file_counts[cb_file] += 1
+                                        cost = self.budget_manager.estimate_tokens(json.dumps(cb_item))
+                                        cand_sym_budget = _protected_sym_budget()
+                                        if cur_symbols_tokens + cost > cand_sym_budget:
+                                            _make_headroom(cost, cand_sym_budget)
+                                        if cur_symbols_tokens + cost <= cand_sym_budget:
+                                            ev_dict = {
+                                                "symbol": sym_m["name"],
+                                                "location": f"{sym_m['file_path']}:{sym_m['start_line']}",
+                                                "signature": sym_m["signature"],
+                                            }
+                                            _append_entity(cb_item, ev_dict)
+                                            distinct_code_files.add(cb_file)
+                                            file_counts[cb_file] += 1
+                                            cur_symbols_tokens += cost
+                                        else:
+                                            _record_omitted_entity(sym_m["id"], name=sym_m["name"], file_path=sym_m["file_path"])
                         if ext in (".sql", ".proto", ".graphql", ".prisma") or any(
                             k in parent_str.lower() for k in ("migration", "schema", "proto", "sql")
                         ):
@@ -1624,6 +1848,7 @@ class ContextAssembler:
                                     """
                                     SELECT path FROM files
                                     WHERE path LIKE ? AND path != ? AND path LIKE ?
+                                    ORDER BY path DESC
                                     LIMIT 3
                                     """,
                                     (f"{parent_str}/%", fp, f"%{ext}"),
@@ -1631,7 +1856,6 @@ class ContextAssembler:
                                 for srow in sib_rows:
                                     spath = srow["path"]
                                     if spath not in distinct_code_files and len(distinct_code_files) < MAX_FILES:
-                                        distinct_code_files.add(spath)
                                         sym_match = conn.execute(
                                             """
                                             SELECT id, file_path, name, kind, signature, start_line, end_line, ast_fingerprint
@@ -1661,14 +1885,16 @@ class ContextAssembler:
                                                 "companion": True,
                                             }
                                         cost = self.budget_manager.estimate_tokens(json.dumps(sib_item))
-                                        if cur_symbols_tokens + cost <= budget.symbols_budget or not selected_entities:
-                                            selected_entities.append(sib_item)
+                                        cand_sym_budget = _protected_sym_budget()
+                                        if cur_symbols_tokens + cost <= cand_sym_budget or not selected_entities:
+                                            distinct_code_files.add(spath)
+                                            ev_dict = {
+                                                "entity": Path(spath).name,
+                                                "type": "directory_companion",
+                                                "location": spath,
+                                            }
+                                            _append_entity(sib_item, ev_dict)
                                             cur_symbols_tokens += cost
-                                        source_evidence.append({
-                                            "entity": Path(spath).name,
-                                            "type": "directory_companion",
-                                            "location": spath,
-                                        })
 
             # Phase 3: Ingest remaining candidates up to MAX_FILES
             _ingest_candidates(fused_candidates, max_files=MAX_FILES)
@@ -1717,49 +1943,305 @@ class ContextAssembler:
                             cur_tests_tokens += cost
 
             # ---------------------------------------------------------
-            # 5. Relationships (bounded by relationships_budget)
+            # 5. Relationships & Cross-Boundary Chain Completeness
             # ---------------------------------------------------------
             cur_rels_tokens = 0
-            candidate_ids = [c["entity_id"] for c in fused_candidates]
+            selected_ids: List[str] = []
             for ent in selected_entities:
+                if ent.get("symbol_id"):
+                    selected_ids.append(ent["symbol_id"])
+                if ent.get("entity_id"):
+                    selected_ids.append(ent["entity_id"])
                 if ent.get("file_path"):
-                    candidate_ids.append(f"file:{ent['file_path']}")
-            if candidate_ids:
-                unique_cands = list(dict.fromkeys(candidate_ids))[:25]
-                placeholders = ",".join("?" for _ in unique_cands)
-                params = unique_cands + unique_cands
-                rel_rows = conn.execute(
+                    selected_ids.append(f"file:{ent['file_path']}")
+            selected_id_set = set(selected_ids)
+
+            candidate_ids = list(dict.fromkeys(selected_ids + [c["entity_id"] for c in fused_candidates]))
+            fetched_rel_rows: List[sqlite3.Row] = []
+            seen_rel_tuples: Set[Tuple[str, str, str]] = set()
+
+            def _fetch_rels_for_ids(node_ids: List[str], limit_rows: int = 80) -> List[sqlite3.Row]:
+                if not node_ids:
+                    return []
+                unique_ids = list(dict.fromkeys(node_ids))[:100]
+                ph = ",".join("?" for _ in unique_ids)
+                return conn.execute(
                     f"""
-                    SELECT source_id, target_id, rel_type, evidence_source, evidence_location
+                    SELECT source_id, target_id, rel_type, evidence_source, evidence_location, confidence, ambiguity_details
                     FROM relationships
-                    WHERE (source_id IN ({placeholders}) OR target_id IN ({placeholders}))
+                    WHERE (source_id IN ({ph}) OR target_id IN ({ph}))
                       AND (rel_type != 'IMPORTS' OR (source_id LIKE 'file:%' AND target_id LIKE 'file:%'))
                       AND target_id NOT LIKE 'module:%'
                       AND source_id NOT LIKE 'module:%'
-                    LIMIT 30;
+                    LIMIT ?
                     """,
-                    params,
+                    (*unique_ids, *unique_ids, limit_rows),
                 ).fetchall()
-                for r in rel_rows:
-                    rel_dict = {
-                        "source": r["source_id"],
-                        "target": r["target_id"],
-                        "rel_type": r["rel_type"],
-                        "evidence": r["evidence_source"],
-                        "location": r["evidence_location"],
-                    }
-                    cost = self.budget_manager.estimate_tokens(json.dumps(rel_dict))
-                    if cur_rels_tokens + cost <= budget.relationships_budget:
-                        relationships.append(rel_dict)
-                        cur_rels_tokens += cost
+
+            def _collect_rows(rows: List[sqlite3.Row]) -> None:
+                for r in rows:
+                    key = (r["source_id"], r["rel_type"], r["target_id"])
+                    if key not in seen_rel_tuples:
+                        seen_rel_tuples.add(key)
+                        fetched_rel_rows.append(r)
+
+            if candidate_ids:
+                # Hop 1: all selected_entities + top fused candidates
+                hop1_rows = _fetch_rels_for_ids(candidate_ids[:80], limit_rows=100)
+                _collect_rows(hop1_rows)
+
+                # Hop 2: expand 1-hop table:/api:/rpc:/policy: targets/sources to complete service->table->policy / frontend->api->backend chains
+                hop1_chain_targets: List[str] = []
+                for r in hop1_rows:
+                    for end_id in (r["source_id"], r["target_id"]):
+                        if end_id.startswith(("table:", "api:", "rpc:", "policy:")) and end_id not in candidate_ids:
+                            hop1_chain_targets.append(end_id)
+                if hop1_chain_targets:
+                    hop2_rows = _fetch_rels_for_ids(hop1_chain_targets, limit_rows=80)
+                    _collect_rows(hop2_rows)
+
+                    # Hop 3: for backend handler files discovered via EXPOSES_ENDPOINT/HANDLES_ROUTE/DEFINES_ENDPOINT,
+                    # fetch their READS_TABLE/WRITES_TABLE/USES_RPC/CONSTRAINED_BY edges
+                    hop2_backend_files: List[str] = []
+                    for r in hop2_rows:
+                        if r["rel_type"] in ("EXPOSES_ENDPOINT", "HANDLES_ROUTE", "DEFINES_ENDPOINT"):
+                            for end_id in (r["source_id"], r["target_id"]):
+                                if end_id.startswith("file:") and end_id not in selected_id_set:
+                                    hop2_backend_files.append(end_id)
+                    if hop2_backend_files:
+                        hop3_rows = _fetch_rels_for_ids(hop2_backend_files, limit_rows=50)
+                        _collect_rows(hop3_rows)
+
+            # Surface AMBIGUOUS cross-boundary edges in uncertainties
+            for r in fetched_rel_rows:
+                conf = (r["confidence"] or "").lower()
+                if conf == "ambiguous":
+                    details = r["ambiguity_details"] or "multiple candidate packages match target"
+                    _add_uncertainty(
+                        f"AMBIGUOUS_OWNERSHIP: {r['source_id']} --{r['rel_type']}--> {r['target_id']} ({details})."
+                    )
+
+            def _rel_sort_key(r: sqlite3.Row) -> Tuple[int, int, int, str, str, str]:
+                prio = self.REL_PRIORITY.get(r["rel_type"], 3)
+                in_sel = (1 if r["source_id"] in selected_id_set else 0) + (1 if r["target_id"] in selected_id_set else 0)
+                is_essential = 1 if r["rel_type"] in self.ESSENTIAL_REL_TYPES else 0
+                return (-prio, -is_essential, -in_sel, r["source_id"], r["rel_type"], r["target_id"])
+
+            sorted_rel_rows = sorted(fetched_rel_rows, key=_rel_sort_key)
+
+            # Pull missing essential 1-hop/2-hop chain entities (e.g., table:/policy:/api:/rpc:, backend handler, newer migration)
+            def _materialize_chain_entity(node_id: str) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], str]]:
+                if node_id.startswith(("table:", "policy:", "rpc:", "api:")):
+                    erow = conn.execute(
+                        "SELECT id, entity_type, name, path, scope, metadata_json FROM entities WHERE id = ?",
+                        (node_id,),
+                    ).fetchone()
+                    if erow:
+                        epath = erow["path"]
+                        if epath and self._is_universal_test_file(epath):
+                            return None
+                        meta = json.loads(erow["metadata_json"]) if erow["metadata_json"] else {}
+                        item = {
+                            "entity_id": erow["id"],
+                            "name": erow["name"],
+                            "entity_type": erow["entity_type"],
+                            "file_path": epath,
+                            "metadata": meta,
+                            "chain_dependency": True,
+                        }
+                        ev = {
+                            "entity": erow["name"],
+                            "type": erow["entity_type"],
+                            "location": epath,
+                            "metadata": meta,
+                        }
+                        return item, ev, (epath or "")
+                elif node_id.startswith("file:"):
+                    fpath = node_id[len("file:"):].replace("\\", "/")
+                    if self._is_universal_test_file(fpath):
+                        return None
+                    sym_m = conn.execute(
+                        """
+                        SELECT id, file_path, name, kind, signature, start_line, end_line, ast_fingerprint
+                        FROM symbols WHERE file_path = ? AND kind IN ('class', 'function')
+                        ORDER BY (end_line - start_line) DESC LIMIT 1
+                        """,
+                        (fpath,),
+                    ).fetchone()
+                    if sym_m:
+                        item = {
+                            "symbol_id": sym_m["id"],
+                            "name": sym_m["name"],
+                            "file_path": sym_m["file_path"],
+                            "kind": sym_m["kind"],
+                            "lines": f"{sym_m['start_line']}-{sym_m['end_line']}",
+                            "signature": sym_m["signature"],
+                            "ast_fingerprint": sym_m["ast_fingerprint"][:16],
+                            "chain_dependency": True,
+                        }
+                        if not compact:
+                            raw_lines = None
+                            if sym_m["file_path"] in buffers:
+                                raw_lines = buffers[sym_m["file_path"]].splitlines()
+                            elif repo_root and (repo_root / sym_m["file_path"]).exists():
+                                try:
+                                    raw_lines = (repo_root / sym_m["file_path"]).read_text(encoding="utf-8", errors="ignore").splitlines()
+                                except Exception:
+                                    pass
+                            if raw_lines is not None:
+                                s_idx = max(0, sym_m["start_line"] - 1)
+                                e_idx = min(len(raw_lines), sym_m["end_line"])
+                                item["source_code"] = self._compress_source_code(
+                                    "\n".join(raw_lines[s_idx:e_idx]),
+                                    max_lines=18,
+                                    file_path=sym_m["file_path"],
+                                    preserved_terms=_collect_preserved_terms(),
+                                )
+                                item["code_stage"] = 2
+                        ev = {
+                            "symbol": sym_m["name"],
+                            "location": f"{sym_m['file_path']}:{sym_m['start_line']}",
+                            "signature": sym_m["signature"],
+                        }
+                        return item, ev, fpath
+                    f_row = conn.execute("SELECT path FROM files WHERE path = ?", (fpath,)).fetchone()
+                    if f_row:
+                        item = {
+                            "entity_id": f"file:{fpath}",
+                            "name": Path(fpath).name,
+                            "entity_type": "MigrationFile" if fpath.endswith(".sql") else "File",
+                            "file_path": fpath,
+                            "chain_dependency": True,
+                        }
+                        ev = {
+                            "entity": Path(fpath).name,
+                            "type": item["entity_type"],
+                            "location": fpath,
+                        }
+                        return item, ev, fpath
+                return None
+
+            def _is_entity_present(node_id: str) -> bool:
+                if node_id in selected_id_set:
+                    return True
+                if node_id.startswith("file:"):
+                    fp_check = node_id[len("file:"):].replace("\\", "/")
+                    return any((e.get("file_path") or "").replace("\\", "/") == fp_check for e in selected_entities)
+                return any(e.get("entity_id") == node_id or e.get("symbol_id") == node_id for e in selected_entities)
+
+            chain_file_paths: Set[str] = set()
+            if selected_entities and sorted_rel_rows:
+                # Prioritize newer CHANGED_BY/MIGRATES migrations before older ones
+                def _chain_pull_order(r: sqlite3.Row) -> Tuple[int, int, str]:
+                    is_mig = 1 if r["rel_type"] in ("CHANGED_BY", "MIGRATES") else 0
+                    return (0 if r["rel_type"] in ("READS_TABLE", "WRITES_TABLE", "CALLS_API", "EXPOSES_ENDPOINT", "CONSTRAINED_BY", "USES_RPC") else 1, -is_mig, r["source_id"])
+
+                pull_budget_cap = _protected_sym_budget()
+                pulled_count = 0
+                for r in sorted(sorted_rel_rows, key=_chain_pull_order):
+                    if r["rel_type"] not in self.ESSENTIAL_REL_TYPES:
+                        continue
+                    if (r["confidence"] or "").lower() == "ambiguous":
+                        continue
+                    for end_id in (r["source_id"], r["target_id"]):
+                        if end_id.startswith("file:"):
+                            chain_file_paths.add(end_id[len("file:"):].replace("\\", "/"))
+                        if _is_entity_present(end_id):
+                            continue
+                        if not end_id.startswith(("table:", "policy:", "rpc:", "api:")) and r["rel_type"] not in (
+                            "EXPOSES_ENDPOINT", "HANDLES_ROUTE", "DEFINES_ENDPOINT", "CHANGED_BY", "MIGRATES", "READS_TABLE", "WRITES_TABLE"
+                        ):
+                            continue
+                        if pulled_count >= 8:
+                            continue
+                        mat = _materialize_chain_entity(end_id)
+                        if not mat:
+                            continue
+                        m_item, m_ev, m_fp = mat
+                        cost = self.budget_manager.estimate_tokens(json.dumps(m_item))
+                        if cur_symbols_tokens + cost > pull_budget_cap:
+                            _make_headroom(cost, pull_budget_cap)
+                        if cur_symbols_tokens + cost > pull_budget_cap and "source_code" in m_item:
+                            del m_item["source_code"]
+                            m_item.pop("code_stage", None)
+                            cost = self.budget_manager.estimate_tokens(json.dumps(m_item))
+                        if cur_symbols_tokens + cost <= pull_budget_cap:
+                            _append_entity(m_item, m_ev)
+                            cur_symbols_tokens += cost
+                            selected_id_set.add(end_id)
+                            if m_fp:
+                                distinct_code_files.add(m_fp)
+                                chain_file_paths.add(m_fp)
+                            pulled_count += 1
+                        else:
+                            _record_omitted_entity(end_id, name=m_item.get("name"), file_path=m_fp or None)
+
+            rel_budget_cap = max(budget.relationships_budget, self.budget_manager.reserved_relationship_floor(budget))
+            for r in sorted_rel_rows:
+                rel_dict: Dict[str, Any] = {
+                    "source": r["source_id"],
+                    "target": r["target_id"],
+                    "rel_type": r["rel_type"],
+                    "evidence": r["evidence_source"],
+                    "location": r["evidence_location"],
+                }
+                if (r["confidence"] or "").lower() == "ambiguous":
+                    rel_dict["confidence"] = "ambiguous"
+                    if r["ambiguity_details"]:
+                        rel_dict["ambiguity_details"] = r["ambiguity_details"]
+                cost = self.budget_manager.estimate_tokens(json.dumps(rel_dict))
+                if cur_rels_tokens + cost <= rel_budget_cap:
+                    relationships.append(rel_dict)
+                    cur_rels_tokens += cost
+                elif r["rel_type"] in self.ESSENTIAL_REL_TYPES:
+                    _record_omitted_rel(r["source_id"], r["rel_type"], r["target_id"])
 
             # Check for ambiguities
             if not features:
-                uncertainties.append("No unambiguous feature candidate seeded for query.")
+                _add_uncertainty("No unambiguous feature candidate seeded for query.")
             if not selected_entities:
-                uncertainties.append("No exact symbol candidates identified; broad lexical expansion used.")
+                _add_uncertainty("No exact symbol candidates identified; broad lexical expansion used.")
+
+            # Schema Evolution Diagnostics (when schema/migration/client entities are present)
+            has_schema_or_client = any(
+                (e.get("entity_id") or "").startswith(("table:", "col:", "policy:", "rpc:"))
+                or (e.get("file_path") or "").endswith(".sql")
+                or "types." in (e.get("file_path") or "").lower()
+                or "generated" in (e.get("file_path") or "").lower()
+                for e in selected_entities
+            ) or any(
+                r.get("rel_type") in ("READS_TABLE", "WRITES_TABLE", "MIGRATES", "CHANGED_BY", "GENERATED_FROM", "CONSTRAINED_BY")
+                for r in relationships
+            )
+            if has_schema_or_client:
+                try:
+                    from tms.analyzer.schema_evolution import analyze_schema_evolution
+                    evo = analyze_schema_evolution(self.db_manager, selected_entities, relationships)
+                    if isinstance(evo, dict):
+                        disclaimer = evo.get("source_schema_disclaimer")
+                        if disclaimer:
+                            _add_uncertainty(disclaimer)
+                        for u_msg in evo.get("uncertainties", []) or []:
+                            _add_uncertainty(str(u_msg))
+                        stale_cols = {
+                            c.get("old_column") or c.get("column")
+                            for c in (evo.get("renamed_or_dropped_columns") or [])
+                            if isinstance(c, dict)
+                        }
+                        if stale_cols:
+                            for e in selected_entities:
+                                if (e.get("entity_id") or "").startswith("col:") and e.get("name") in stale_cols:
+                                    e.setdefault("metadata", {})["status"] = "stale"
+                except Exception:
+                    pass
 
             # Top-K Sibling Diversity (Maximum Marginal Relevance):
+            for r in relationships:
+                if r.get("rel_type") in self.ESSENTIAL_REL_TYPES:
+                    for end_id in (r.get("source", ""), r.get("target", "")):
+                        if end_id.startswith("file:"):
+                            chain_file_paths.add(end_id[len("file:"):].replace("\\", "/"))
+
             if len(distinct_code_files) > 2:
                 diverse_entities: List[Dict[str, Any]] = []
                 deferred_entities: List[Dict[str, Any]] = []
@@ -1771,7 +2253,7 @@ class ContextAssembler:
                 non_rel_pass: List[Dict[str, Any]] = []
                 for ent in selected_entities:
                     fp = ent.get("file_path")
-                    is_h = ent.get("container_hoisted") or ent.get("layout_child_hoisted")
+                    is_h = ent.get("container_hoisted") or ent.get("layout_child_hoisted") or ent.get("chain_dependency") or ent.get("schema_bridge")
                     if fp and (_is_file_query_relevant(fp.replace("\\", "/").strip().lstrip("./")) or is_h):
                         rel_pass.append(ent)
                     else:
@@ -1803,7 +2285,6 @@ class ContextAssembler:
                 has_ui_intent = bool(q_toks & {"screen", "screens", "page", "pages", "view", "views", "widget", "widgets", "dialog", "modal", "sheet", "ui"})
                 is_pure_data = has_data_intent and not has_ui_intent
                 has_config_intent = bool(q_toks & {"config", "configuration", "toml", "yaml", "manifest", "pubspec", "dependencies", "setup"})
-                has_routing_intent = bool(q_toks & {"route", "routes", "routing", "router", "redirect", "navigation", "guard", "guards"})
 
                 ARCH_PERSONAS = ("admin", "teacher", "student", "captain", "vendor", "client", "agency", "driver", "manager")
 
@@ -1817,6 +2298,16 @@ class ContextAssembler:
                         continue
 
                     clean_fp = fp.replace(chr(92), "/").strip().lstrip("./")
+                    eid_str = ent.get("entity_id") or ""
+                    is_col_ent = eid_str.startswith("col:")
+                    is_primary_schema_ent = eid_str.startswith(("table:", "policy:", "rpc:", "api:"))
+                    is_chain_linked = (clean_fp in chain_file_paths) or bool(ent.get("chain_dependency")) or bool(ent.get("schema_bridge")) or is_primary_schema_ent
+
+                    # Keep non-col entities from an already-selected file together (e.g. table + policy in 001_schema.sql)
+                    if clean_fp in top_seen_files and not is_col_ent:
+                        diverse_entities.append(ent)
+                        continue
+
                     leaf_dir = self._get_feature_scope(clean_fp)
                     is_cand_rel = _is_file_query_relevant(clean_fp)
                     is_primary = not ent.get("companion") and not ent.get("hoisted")
@@ -1828,10 +2319,14 @@ class ContextAssembler:
                     migration_count = sum(1 for f in top_seen_files if f.endswith(".sql") or "migrations/" in f)
                     edge_func_count = sum(1 for f in top_seen_files if "supabase/functions/" in f or "edge_functions" in f)
 
-                    if is_migration and not q_has_migration and len(top_seen_files) >= 1:
+                    if is_col_ent and not q_has_migration:
                         deferred_entities.append(ent)
                         continue
-                    if is_migration and migration_count >= 1:
+                    if is_migration and not is_chain_linked and not q_has_migration and len(top_seen_files) >= 1:
+                        deferred_entities.append(ent)
+                        continue
+                    max_migrations = 2 if is_chain_linked else 1
+                    if is_migration and migration_count >= max_migrations:
                         deferred_entities.append(ent)
                         continue
 
@@ -1882,10 +2377,8 @@ class ContextAssembler:
                         deferred_entities.append(ent)
                         continue
 
-                    if clean_fp in top_seen_files:
-                        diverse_entities.append(ent)
-                    elif len(top_seen_files) < top_window_files:
-                        if top_dir_counts[leaf_dir] < max_allowed or is_hoisted or is_screen or (is_primary and is_cand_rel):
+                    if len(top_seen_files) < top_window_files:
+                        if top_dir_counts[leaf_dir] < max_allowed or is_hoisted or is_screen or is_chain_linked or (is_primary and is_cand_rel):
                             diverse_entities.append(ent)
                             top_seen_files.add(clean_fp)
                             top_dir_counts[leaf_dir] += 1
@@ -1899,6 +2392,7 @@ class ContextAssembler:
                         deferred_entities.append(ent)
 
                 selected_entities = diverse_entities + deferred_entities
+                _rebuild_source_evidence()
 
             # Estimate final token count and strictly clamp to budget.total_budget
             def _build_payload_text():
@@ -1913,13 +2407,38 @@ class ContextAssembler:
                     "memory": memory,
                 })
 
+            essential_ids: Set[str] = set()
+            for r in relationships:
+                if r.get("rel_type") in self.ESSENTIAL_REL_TYPES:
+                    essential_ids.add(r.get("source", ""))
+                    essential_ids.add(r.get("target", ""))
+
+            def _is_essential_ent(ent: Dict[str, Any]) -> bool:
+                eid_v = ent.get("entity_id") or ""
+                if eid_v.startswith(("table:", "policy:", "rpc:", "api:")):
+                    return True
+                if ent.get("chain_dependency") or ent.get("schema_bridge"):
+                    return True
+                fp_v = ent.get("file_path")
+                cand_keys = {eid_v, ent.get("symbol_id") or "", f"file:{fp_v}" if fp_v else ""}
+                return bool(cand_keys & essential_ids)
+
+            preserved_terms = _collect_preserved_terms()
             payload_text = _build_payload_text()
             token_est = self.budget_manager.estimate_tokens(payload_text)
 
-            # Strict progressive trimming to enforce budget ceiling
+            # Strict progressive trimming to enforce budget ceiling:
+            # 1) Trim low-priority structural edges (CONTAINS/IMPORTS/non-essential)
+            # 2) Trim tests/memory and compress source_code (stage 1 -> stage 2 -> strip)
+            # 3) Trim non-essential entities/features/constraints BEFORE essential chain entities or cross-boundary edges
+            # 4) If essential items still cannot fit, drop them into omitted_dependencies & mark coverage_complete=False
             while token_est > budget.total_budget:
-                if relationships:
-                    relationships.pop()
+                non_essential_rel_idx = next(
+                    (idx for idx in range(len(relationships) - 1, -1, -1) if relationships[idx].get("rel_type") not in self.ESSENTIAL_REL_TYPES),
+                    -1,
+                )
+                if non_essential_rel_idx >= 0:
+                    relationships.pop(non_essential_rel_idx)
                 elif len(tests) > 1:
                     tests.pop()
                 elif len(memory) > 1:
@@ -1927,60 +2446,78 @@ class ContextAssembler:
                 elif enable_knapsack and any("source_code" in e and e.get("code_stage", 0) < 1 for e in selected_entities):
                     for e in selected_entities:
                         if "source_code" in e and e.get("code_stage", 0) < 1:
-                            fp = e.get("file_path", "")
-                            e["source_code"] = self._compress_source_code(e["source_code"], max_lines=35, file_path=fp)
-                            e["code_stage"] = 1
+                            _compress_entity_step(e, preserved_terms)
                             break
                 elif enable_knapsack and any("source_code" in e and e.get("code_stage", 0) < 2 for e in selected_entities):
                     for e in selected_entities:
                         if "source_code" in e and e.get("code_stage", 0) < 2:
-                            fp = e.get("file_path", "")
-                            e["source_code"] = self._compress_source_code(e["source_code"], max_lines=18, file_path=fp)
-                            e["code_stage"] = 2
+                            _compress_entity_step(e, preserved_terms)
                             break
-                elif enable_knapsack and any("source_code" in e for e in selected_entities):
-                    largest_ent = max((e for e in selected_entities if "source_code" in e), key=lambda x: len(x.get("source_code", "")), default=None)
-                    if largest_ent and "source_code" in largest_ent:
-                        del largest_ent["source_code"]
-                        largest_ent.pop("code_stage", None)
-                elif len(selected_entities) > 1:
-                    non_rel_indices = [
-                        idx for idx, e in enumerate(selected_entities)
-                        if not _is_file_query_relevant((e.get("file_path") or "").replace("\\", "/").strip().lstrip("./"))
-                        and not e.get("container_hoisted")
-                        and not e.get("layout_child_hoisted")
-                    ]
-                    if non_rel_indices:
-                        pop_idx = non_rel_indices[-1]
-                        selected_entities.pop(pop_idx)
-                        if source_evidence and pop_idx < len(source_evidence):
-                            source_evidence.pop(pop_idx)
-                    else:
-                        selected_entities.pop()
-                        if source_evidence:
-                            source_evidence.pop()
-                elif len(features) > 1:
-                    features.pop()
-                elif len(constraints) > 1:
-                    constraints.pop()
-                elif selected_entities and "source_code" in selected_entities[0]:
-                    del selected_entities[0]["source_code"]
                 elif tests:
                     tests.pop()
                 elif memory:
                     memory.pop()
+                elif len(constraints) > 1:
+                    constraints.pop()
+                elif len(features) > 1:
+                    features.pop()
+                elif enable_knapsack and any("source_code" in e for e in selected_entities):
+                    non_ess_code = [e for e in selected_entities if "source_code" in e and not _is_essential_ent(e)]
+                    pool_code = non_ess_code if non_ess_code else [e for e in selected_entities if "source_code" in e]
+                    largest_ent = max(pool_code, key=lambda x: len(x.get("source_code", "")), default=None)
+                    if largest_ent and "source_code" in largest_ent:
+                        del largest_ent["source_code"]
+                        largest_ent.pop("code_stage", None)
+                elif len(selected_entities) > 1 and any(
+                    not _is_essential_ent(e)
+                    and not _is_file_query_relevant((e.get("file_path") or "").replace("\\", "/").strip().lstrip("./"))
+                    and not e.get("container_hoisted")
+                    and not e.get("layout_child_hoisted")
+                    for e in selected_entities
+                ):
+                    non_rel_indices = [
+                        idx for idx, e in enumerate(selected_entities)
+                        if not _is_essential_ent(e)
+                        and not _is_file_query_relevant((e.get("file_path") or "").replace("\\", "/").strip().lstrip("./"))
+                        and not e.get("container_hoisted")
+                        and not e.get("layout_child_hoisted")
+                    ]
+                    selected_entities.pop(non_rel_indices[-1])
+                    _rebuild_source_evidence()
+                elif len(selected_entities) > 1 and any(not _is_essential_ent(e) for e in selected_entities):
+                    non_ess_indices = [idx for idx, e in enumerate(selected_entities) if not _is_essential_ent(e)]
+                    selected_entities.pop(non_ess_indices[-1])
+                    _rebuild_source_evidence()
                 elif constraints:
                     constraints.pop()
-                elif source_evidence:
-                    source_evidence.pop()
                 elif features and "metadata" in features[0]:
                     del features[0]["metadata"]
                 elif features and len(features[0].get("routes", [])) > 2:
                     features[0]["routes"] = features[0]["routes"][:2]
                 elif features:
                     features.pop()
-                elif selected_entities and len(selected_entities[0].get("signature", "")) > 60:
-                    selected_entities[0]["signature"] = selected_entities[0]["signature"][:60] + "..."
+                elif selected_entities and any("source_code" in e for e in selected_entities):
+                    for e in reversed(selected_entities):
+                        if "source_code" in e:
+                            del e["source_code"]
+                            e.pop("code_stage", None)
+                            break
+                elif relationships:
+                    dropped_rel = relationships.pop()
+                    _record_omitted_rel(
+                        dropped_rel.get("source", ""),
+                        dropped_rel.get("rel_type", ""),
+                        dropped_rel.get("target", ""),
+                    )
+                elif len(selected_entities) > 1:
+                    dropped_ent = selected_entities.pop()
+                    _rebuild_source_evidence()
+                    dep_id = dropped_ent.get("entity_id") or dropped_ent.get("symbol_id") or (f"file:{dropped_ent['file_path']}" if dropped_ent.get("file_path") else dropped_ent.get("name", ""))
+                    _record_omitted_entity(dep_id, name=dropped_ent.get("name"), file_path=dropped_ent.get("file_path"))
+                elif source_evidence:
+                    source_evidence.pop()
+                elif selected_entities and len(selected_entities[0].get("signature") or "") > 60:
+                    selected_entities[0]["signature"] = (selected_entities[0].get("signature") or "")[:60] + "..."
                 elif selected_entities and "ast_fingerprint" in selected_entities[0]:
                     del selected_entities[0]["ast_fingerprint"]
                 else:
@@ -1991,6 +2528,15 @@ class ContextAssembler:
 
             for e in selected_entities:
                 e.pop("code_stage", None)
+                e.pop("chain_dependency", None)
+
+            coverage_complete = len(omitted_dependencies) == 0
+            if not coverage_complete:
+                for item in omitted_dependencies[:6]:
+                    label = item.get("entity_id") or f"{item.get('source')} --{item.get('rel_type')}--> {item.get('target')}"
+                    _add_uncertainty(
+                        f"Incomplete dependency coverage: omitted {label} under token pressure; follow up with {item['follow_up']}."
+                    )
 
             return ResolvedTaskContext(
                 task_query=task_query,
@@ -2003,6 +2549,8 @@ class ContextAssembler:
                 constraints=constraints,
                 memory=memory,
                 uncertainties=uncertainties,
+                omitted_dependencies=omitted_dependencies,
+                coverage_complete=coverage_complete,
                 token_estimate=token_est,
                 freshness="fresh",
             )

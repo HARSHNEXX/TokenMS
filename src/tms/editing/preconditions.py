@@ -5,6 +5,7 @@ Verifies symbol existence, scope uniqueness, and normalized AST fingerprint
 before permitting an edit, preventing silent overwrite of drifted code.
 """
 
+import hashlib
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 from tree_sitter import Language, Node, Parser
@@ -24,21 +25,29 @@ class ASTPreconditionChecker:
         self.config = config
         self.code_parser = CodeParser()
 
-    def verify_and_locate_symbol(
+    def verify_and_locate_symbol_snapshot(
         self,
         rel_path: str,
         symbol_name: str,
         expected_ast_fingerprint: Optional[str] = None,
         scope: Optional[str] = None,
         unsaved_buffers: Optional[Dict[str, str]] = None,
-    ) -> Tuple[int, int, str]:
+        source_bytes_override: Optional[bytes] = None,
+    ) -> Tuple[int, int, str, bytes, str]:
         """
-        Locates the target symbol in current source or live unsaved buffer.
-        Returns: (start_byte, end_byte, current_ast_fingerprint).
-        Raises: SymbolNotFoundError, AmbiguousSymbolError, or PreconditionFailedError.
+        Locate the target symbol in current source, live buffer, or explicit byte snapshot.
+
+        Returns:
+            (start_byte, end_byte, current_ast_fingerprint, source_bytes, source_sha256).
+
+        Raises:
+            SymbolNotFoundError, AmbiguousSymbolError, or PreconditionFailedError.
         """
         buffers = unsaved_buffers or {}
-        if rel_path in buffers:
+        if source_bytes_override is not None:
+            source_bytes = source_bytes_override
+            ext = Path(rel_path).suffix.lower()
+        elif rel_path in buffers:
             source_bytes = buffers[rel_path].encode("utf-8")
             ext = Path(rel_path).suffix.lower()
         else:
@@ -47,6 +56,8 @@ class ASTPreconditionChecker:
                 raise SymbolNotFoundError(f"File '{rel_path}' does not exist on disk or in live buffers.")
             source_bytes = abs_path.read_bytes()
             ext = abs_path.suffix.lower()
+
+        source_sha256 = hashlib.sha256(source_bytes).hexdigest()
 
         from tms.analyzer.scanner import LANGUAGE_EXTENSIONS
         language = LANGUAGE_EXTENSIONS.get(ext, "javascript")
@@ -132,4 +143,26 @@ class ASTPreconditionChecker:
                     f"found current fingerprint '{current_fp}'. Target symbol has changed structurally since retrieval."
                 )
 
-        return target_node.start_byte, target_node.end_byte, current_fp
+        return target_node.start_byte, target_node.end_byte, current_fp, source_bytes, source_sha256
+
+    def verify_and_locate_symbol(
+        self,
+        rel_path: str,
+        symbol_name: str,
+        expected_ast_fingerprint: Optional[str] = None,
+        scope: Optional[str] = None,
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, int, str]:
+        """
+        Locates the target symbol in current source or live unsaved buffer.
+        Returns: (start_byte, end_byte, current_ast_fingerprint).
+        Raises: SymbolNotFoundError, AmbiguousSymbolError, or PreconditionFailedError.
+        """
+        start_byte, end_byte, current_fp, _, _ = self.verify_and_locate_symbol_snapshot(
+            rel_path=rel_path,
+            symbol_name=symbol_name,
+            expected_ast_fingerprint=expected_ast_fingerprint,
+            scope=scope,
+            unsaved_buffers=unsaved_buffers,
+        )
+        return start_byte, end_byte, current_fp

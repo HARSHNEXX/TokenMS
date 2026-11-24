@@ -177,11 +177,98 @@ export async function getInventoryItems(supabase) {
     resolver = TaskContextResolver(temp_repo, db_mgr)
     context = resolver.resolve_task_context("Why does the inventory query return no rows for staff users?")
 
-    # Verify cross-boundary discovery:
-    # Top entities must include table:inventory or policy
-    entity_names = [e["name"] for e in context.selected_entities]
-    assert "inventory" in entity_names
+    # Verify cross-boundary discovery with exact entity and edge assertions
+    _assert_cross_boundary_resolution(context.selected_entities, context.relationships)
 
-    # Relationships must link service to table:inventory and table to policy
-    rel_targets = [r["target"] for r in context.relationships]
-    assert any("inventory" in t for t in rel_targets)
+
+def _assert_cross_boundary_resolution(selected_entities, relationships):
+    """Verify exact service symbol, table, RLS policy, and connecting cross-boundary edges."""
+    has_service_symbol = any(
+        e.get("name") == "getInventoryItems"
+        and (e.get("file_path") or "").replace("\\", "/") == "src/services/inventoryService.ts"
+        for e in selected_entities
+    )
+    assert has_service_symbol, (
+        f"Expected getInventoryItems from src/services/inventoryService.ts in {selected_entities}"
+    )
+
+    has_table = any(
+        e.get("entity_id") == "table:inventory"
+        and (e.get("file_path") or "").replace("\\", "/") == "supabase/migrations/001_schema.sql"
+        for e in selected_entities
+    )
+    assert has_table, (
+        f"Expected table:inventory from supabase/migrations/001_schema.sql in {selected_entities}"
+    )
+
+    has_policy = any(
+        e.get("entity_id") == "policy:inventory:staff_read_inventory"
+        and (e.get("file_path") or "").replace("\\", "/") == "supabase/migrations/001_schema.sql"
+        for e in selected_entities
+    )
+    assert has_policy, (
+        f"Expected policy:inventory:staff_read_inventory from supabase/migrations/001_schema.sql in {selected_entities}"
+    )
+
+    edge_triples = {(r.get("source"), r.get("rel_type"), r.get("target")) for r in relationships}
+    assert (
+        "file:src/services/inventoryService.ts",
+        "READS_TABLE",
+        "table:inventory",
+    ) in edge_triples, f"Missing service->table READS_TABLE edge in {edge_triples}"
+    assert (
+        "table:inventory",
+        "CONSTRAINED_BY",
+        "policy:inventory:staff_read_inventory",
+    ) in edge_triples, f"Missing table->policy CONSTRAINED_BY edge in {edge_triples}"
+
+
+def test_cross_boundary_assertions_reject_missing_or_wrong_targets():
+    """Negative verification: missing any required entity or edge must fail independently."""
+    valid_entities = [
+        {"symbol_id": "sym:src/services/inventoryService.ts:getInventoryItems", "name": "getInventoryItems", "file_path": "src/services/inventoryService.ts"},
+        {"entity_id": "table:inventory", "name": "inventory", "file_path": "supabase/migrations/001_schema.sql"},
+        {"entity_id": "policy:inventory:staff_read_inventory", "name": "staff_read_inventory", "file_path": "supabase/migrations/001_schema.sql"},
+    ]
+    valid_edges = [
+        {"source": "file:src/services/inventoryService.ts", "rel_type": "READS_TABLE", "target": "table:inventory"},
+        {"source": "table:inventory", "rel_type": "CONSTRAINED_BY", "target": "policy:inventory:staff_read_inventory"},
+    ]
+    _assert_cross_boundary_resolution(valid_entities, valid_edges)
+
+    # 1. Missing service symbol
+    with pytest.raises(AssertionError):
+        _assert_cross_boundary_resolution(valid_entities[1:], valid_edges)
+
+    # 2. Wrong file path on service symbol
+    wrong_svc = [dict(valid_entities[0], file_path="src/other/inventoryService.ts"), *valid_entities[1:]]
+    with pytest.raises(AssertionError):
+        _assert_cross_boundary_resolution(wrong_svc, valid_edges)
+
+    # 3. Missing table:inventory
+    with pytest.raises(AssertionError):
+        _assert_cross_boundary_resolution([valid_entities[0], valid_entities[2]], valid_edges)
+
+    # 4. Missing policy:inventory:staff_read_inventory
+    with pytest.raises(AssertionError):
+        _assert_cross_boundary_resolution(valid_entities[:2], valid_edges)
+
+    # 5. Missing READS_TABLE edge or wrong target
+    with pytest.raises(AssertionError):
+        _assert_cross_boundary_resolution(valid_entities, [valid_edges[1]])
+    wrong_read_edge = [
+        {"source": "file:src/services/inventoryService.ts", "rel_type": "READS_TABLE", "target": "table:other"},
+        valid_edges[1],
+    ]
+    with pytest.raises(AssertionError):
+        _assert_cross_boundary_resolution(valid_entities, wrong_read_edge)
+
+    # 6. Missing CONSTRAINED_BY edge or wrong policy target
+    with pytest.raises(AssertionError):
+        _assert_cross_boundary_resolution(valid_entities, [valid_edges[0]])
+    wrong_policy_edge = [
+        valid_edges[0],
+        {"source": "table:inventory", "rel_type": "CONSTRAINED_BY", "target": "policy:other:other_policy"},
+    ]
+    with pytest.raises(AssertionError):
+        _assert_cross_boundary_resolution(valid_entities, wrong_policy_edge)

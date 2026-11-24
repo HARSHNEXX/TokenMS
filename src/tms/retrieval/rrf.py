@@ -22,10 +22,15 @@ class WeightedRRF:
         self.w_lexical = config.weight_lexical
         self.w_graph = config.weight_graph
         self.w_semantic = config.weight_semantic
+        self._cached_subprojects: Optional[Set[str]] = None
+
+    def invalidate_cache(self) -> None:
+        """Clear cached nested subproject roots so manifest additions or removals are reflected."""
+        self._cached_subprojects = None
 
     def _get_nested_subprojects(self) -> Set[str]:
         """Detect nested project roots (e.g. admin/txm_admin) with their own manifest files."""
-        if hasattr(self, "_cached_subprojects"):
+        if self._cached_subprojects is not None:
             return self._cached_subprojects
         subprojects: Set[str] = set()
         repo_root = getattr(self.config, "repo_root", None)

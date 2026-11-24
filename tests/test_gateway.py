@@ -38,8 +38,8 @@ def add_numbers(a: int, b: int) -> int:
 def test_gateway_operations(gateway_service):
     # 1. get_status
     status = gateway_service.get_status()
-    assert status["tms_version"] == "1.0.0"
-    assert __version__ == "1.0.0"
+    assert status["tms_version"] == "1.0.1"
+    assert __version__ == "1.0.1"
     assert status["health"] == "healthy"
     assert status["journal_mode"].upper() == "WAL"
     assert status["counts"]["files"] >= 1

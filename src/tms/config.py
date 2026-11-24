@@ -5,7 +5,7 @@ Manages repository paths, storage locations, token budgeting, and default polici
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 import os
 
 
@@ -36,6 +36,17 @@ DEFAULT_EXCLUSIONS: List[str] = [
     ".vscode",
     "Pods",
 ]
+
+DEFAULT_HOOK_POLICY: Dict[str, Any] = {
+    "enabled": True,
+    "mode": "advisory",
+    "size_threshold_bytes": 12288,
+    "line_threshold": 250,
+    "max_explicit_range_lines": 200,
+    "allowed_roles": ["editor", "verifier", "debugger", "test_runner"],
+    "restricted_roles": ["explorer", "planner", "researcher", "reader"],
+    "max_consecutive_redirects": 1,
+}
 
 
 @dataclass
@@ -73,6 +84,16 @@ class TMSConfig:
     enable_online_auto_learning: bool = False
     enable_enclosing_context: bool = True
     exclusions: List[str] = field(default_factory=lambda: list(DEFAULT_EXCLUSIONS))
+    hook_policy: Dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_HOOK_POLICY))
+    helper_mode: str = "disabled"
+    helper_provider: str = ""
+    helper_model: str = ""
+    helper_endpoint: str = ""
+    helper_command: str = ""
+    helper_api_key_env: str = ""
+    helper_timeout_ms: int = 10000
+    helper_max_retries: int = 1
+    helper_max_tokens: int = 2000
 
     def __post_init__(self):
         self.repo_root = Path(self.repo_root).resolve()
@@ -138,8 +159,80 @@ class TMSConfig:
                     self.enable_calibrated_reranker = bool(cfg_data["enable_calibrated_reranker"])
                 if "enable_enclosing_context" in cfg_data:
                     self.enable_enclosing_context = bool(cfg_data["enable_enclosing_context"])
+                if "hook_policy" in cfg_data and isinstance(cfg_data["hook_policy"], dict):
+                    merged_hook = dict(DEFAULT_HOOK_POLICY)
+                    merged_hook.update(self.hook_policy)
+                    merged_hook.update(cfg_data["hook_policy"])
+                    self.hook_policy = merged_hook
+                if "helper_mode" in cfg_data:
+                    self.helper_mode = str(cfg_data["helper_mode"])
+                if "helper_provider" in cfg_data:
+                    self.helper_provider = str(cfg_data["helper_provider"])
+                if "helper_model" in cfg_data:
+                    self.helper_model = str(cfg_data["helper_model"])
+                if "helper_endpoint" in cfg_data:
+                    self.helper_endpoint = str(cfg_data["helper_endpoint"])
+                if "helper_command" in cfg_data:
+                    self.helper_command = str(cfg_data["helper_command"])
+                if "helper_api_key_env" in cfg_data:
+                    self.helper_api_key_env = str(cfg_data["helper_api_key_env"])
+                if "helper_timeout_ms" in cfg_data:
+                    self.helper_timeout_ms = int(cfg_data["helper_timeout_ms"])
+                if "helper_max_retries" in cfg_data:
+                    self.helper_max_retries = int(cfg_data["helper_max_retries"])
+                if "helper_max_tokens" in cfg_data:
+                    self.helper_max_tokens = int(cfg_data["helper_max_tokens"])
             except Exception:
                 pass
+
+        # Ensure hook_policy retains all default keys and apply hook/helper env overrides
+        merged_hook_env = dict(DEFAULT_HOOK_POLICY)
+        if isinstance(self.hook_policy, dict):
+            merged_hook_env.update(self.hook_policy)
+        self.hook_policy = merged_hook_env
+
+        env_hook_enabled = os.environ.get("TMS_HOOK_ENABLED")
+        if env_hook_enabled is not None:
+            self.hook_policy["enabled"] = env_hook_enabled.strip().lower() not in ("0", "false", "no", "off")
+        env_hook_mode = os.environ.get("TMS_HOOK_MODE")
+        if env_hook_mode and env_hook_mode.strip().lower() in ("advisory", "enforce"):
+            self.hook_policy["mode"] = env_hook_mode.strip().lower()
+        for env_key, pol_key in (
+            ("TMS_HOOK_SIZE_THRESHOLD_BYTES", "size_threshold_bytes"),
+            ("TMS_HOOK_LINE_THRESHOLD", "line_threshold"),
+            ("TMS_HOOK_MAX_EXPLICIT_RANGE_LINES", "max_explicit_range_lines"),
+            ("TMS_HOOK_MAX_CONSECUTIVE_REDIRECTS", "max_consecutive_redirects"),
+        ):
+            val = os.environ.get(env_key)
+            if val is not None:
+                try:
+                    self.hook_policy[pol_key] = int(val.strip())
+                except ValueError:
+                    pass
+
+        for env_key, attr in (
+            ("TMS_HELPER_MODE", "helper_mode"),
+            ("TMS_HELPER_PROVIDER", "helper_provider"),
+            ("TMS_HELPER_MODEL", "helper_model"),
+            ("TMS_HELPER_ENDPOINT", "helper_endpoint"),
+            ("TMS_HELPER_COMMAND", "helper_command"),
+            ("TMS_HELPER_API_KEY_ENV", "helper_api_key_env"),
+        ):
+            val = os.environ.get(env_key)
+            if val is not None:
+                setattr(self, attr, val.strip())
+
+        for env_key, attr in (
+            ("TMS_HELPER_TIMEOUT_MS", "helper_timeout_ms"),
+            ("TMS_HELPER_MAX_RETRIES", "helper_max_retries"),
+            ("TMS_HELPER_MAX_TOKENS", "helper_max_tokens"),
+        ):
+            val = os.environ.get(env_key)
+            if val is not None:
+                try:
+                    setattr(self, attr, int(val.strip()))
+                except ValueError:
+                    pass
 
     @property
     def tms_dir(self) -> Path:

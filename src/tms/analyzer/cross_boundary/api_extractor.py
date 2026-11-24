@@ -6,8 +6,10 @@ to backend endpoints, bridging frontend components with backend services.
 """
 
 import re
-from typing import Any, Dict, List, Tuple
+from typing import List, Tuple
+
 from tms.analyzer.cross_boundary.base import BaseCrossBoundaryExtractor
+from tms.analyzer.ownership import detect_package_scope, qualify_entity_id
 from tms.models import ConfidenceStatus, Entity, EntityType, Relationship, RelationshipType
 
 
@@ -25,6 +27,7 @@ class APIContractExtractor(BaseCrossBoundaryExtractor):
         entities: List[Entity] = []
         relationships: List[Relationship] = []
 
+        package_scope = detect_package_scope(rel_path, self.config.repo_root)
         file_entity_id = f"file:{rel_path}"
 
         # Match fetch("/api/...") or axios.get("/api/...") or axios.post("/api/...")
@@ -37,13 +40,20 @@ class APIContractExtractor(BaseCrossBoundaryExtractor):
             api_endpoint = match.group(1)
             start_line = text[: match.start()].count("\n") + 1
 
-            api_entity_id = f"api:{api_endpoint}"
+            api_entity_id = qualify_entity_id("api", api_endpoint, package_scope)
             entities.append(
                 Entity(
                     id=api_entity_id,
                     entity_type=EntityType.API,
                     name=api_endpoint,
                     path=rel_path,
+                    scope=package_scope,
+                    metadata={
+                        "endpoint": api_endpoint,
+                        "package_scope": package_scope,
+                        "schema": "public",
+                        "is_definition": False,
+                    },
                 )
             )
 

@@ -3,14 +3,18 @@
 TMS Rust Cross-Boundary Database Extractor
 Detects SQLx macro queries (query!, query_as!) and Diesel ORM constructs (table!,
 insert_into, update, delete, table.filter) in Rust (.rs) files, establishing direct
-edges between Rust source modules and SQLite/PostgreSQL schema tables.
+package/schema-qualified edges between Rust source modules and SQLite/PostgreSQL schema tables.
 """
 
-from pathlib import Path
 import re
-from typing import Any, Dict, List, Set, Tuple
+from typing import List, Set, Tuple
 
 from tms.analyzer.cross_boundary.base import BaseCrossBoundaryExtractor
+from tms.analyzer.ownership import (
+    detect_package_scope,
+    has_local_backend,
+    qualify_entity_id,
+)
 from tms.models import ConfidenceStatus, Entity, EntityType, Relationship, RelationshipType
 
 
@@ -27,15 +31,15 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
         text = content_bytes.decode("utf-8", errors="ignore")
         entities: List[Entity] = []
         relationships: List[Relationship] = []
+
+        package_scope = detect_package_scope(rel_path, self.config.repo_root)
+        locally_bound = has_local_backend(package_scope, self.config.repo_root)
+        client_conf = ConfidenceStatus.VERIFIED if locally_bound else ConfidenceStatus.INFERRED
+
         file_entity_id = f"file:{rel_path}"
         seen_table_ids: Set[str] = set()
 
         # 1. SQLx Queries (query!, query_as!, and runtime query calls)
-        # Examples:
-        # sqlx::query!("SELECT id, email FROM users WHERE id = $1", user_id)
-        # query_as!(Order, "INSERT INTO orders (id, total) VALUES ($1, $2)", ...)
-        # query!("UPDATE accounts SET balance = $1 WHERE id = $2", ...)
-        # query!("DELETE FROM sessions WHERE token = $1", ...)
         sqlx_pattern = re.compile(
             r'(?:sqlx::)?query(?:_as)?!?\s*\(\s*(?:[A-Za-z0-9_<>]+,\s*)?'
             r'(?P<quote>r#*["\']|["\'])(?P<sql>.*?)(?P=quote)',
@@ -46,15 +50,15 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
             sql_text = match.group("sql")
             start_line = text[: match.start()].count("\n") + 1
 
-            # Check writes: INSERT INTO, UPDATE, DELETE FROM
             write_matches = re.findall(
-                r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+([a-zA-Z0-9_]+)",
+                r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:\"?([a-zA-Z0-9_]+)\"?\.)?\"?([a-zA-Z0-9_]+)\"?",
                 sql_text,
                 re.IGNORECASE,
             )
-            for tbl in write_matches:
+            for schema_raw, tbl in write_matches:
+                schema_name = schema_raw or "public"
                 tbl_lower = tbl.lower()
-                target_id = f"table:{tbl_lower}"
+                target_id = qualify_entity_id("table", tbl_lower, package_scope, schema_name)
                 if target_id not in seen_table_ids:
                     seen_table_ids.add(target_id)
                     entities.append(
@@ -62,6 +66,13 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
                             id=target_id,
                             entity_type=EntityType.TABLE,
                             name=tbl_lower,
+                            scope=package_scope,
+                            metadata={
+                                "schema": schema_name,
+                                "package_scope": package_scope,
+                                "is_definition": False,
+                                "unresolved_owner": not locally_bound,
+                            },
                         )
                     )
                 rel_id = f"rel:{file_entity_id}:WRITES_TABLE:{tbl_lower}:{start_line}"
@@ -73,22 +84,21 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
                         rel_type=RelationshipType.WRITES_TABLE,
                         evidence_source=f"sqlx_query('{tbl_lower}')",
                         evidence_location=f"{rel_path}:{start_line}",
-                        confidence=ConfidenceStatus.VERIFIED,
+                        confidence=client_conf,
                     )
                 )
 
-            # Check reads: FROM, JOIN
             read_matches = re.findall(
-                r"\b(?:FROM|JOIN)\s+([a-zA-Z0-9_]+)",
+                r"\b(?:FROM|JOIN)\s+(?:\"?([a-zA-Z0-9_]+)\"?\.)?\"?([a-zA-Z0-9_]+)\"?",
                 sql_text,
                 re.IGNORECASE,
             )
-            for tbl in read_matches:
+            for schema_raw, tbl in read_matches:
+                schema_name = schema_raw or "public"
                 tbl_lower = tbl.lower()
-                # Skip SQL keywords that might follow FROM/JOIN in complex clauses
                 if tbl_lower in ("select", "where", "values", "dual"):
                     continue
-                target_id = f"table:{tbl_lower}"
+                target_id = qualify_entity_id("table", tbl_lower, package_scope, schema_name)
                 if target_id not in seen_table_ids:
                     seen_table_ids.add(target_id)
                     entities.append(
@@ -96,6 +106,13 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
                             id=target_id,
                             entity_type=EntityType.TABLE,
                             name=tbl_lower,
+                            scope=package_scope,
+                            metadata={
+                                "schema": schema_name,
+                                "package_scope": package_scope,
+                                "is_definition": False,
+                                "unresolved_owner": not locally_bound,
+                            },
                         )
                     )
                 rel_id = f"rel:{file_entity_id}:READS_TABLE:{tbl_lower}:{start_line}"
@@ -107,26 +124,20 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
                         rel_type=RelationshipType.READS_TABLE,
                         evidence_source=f"sqlx_query('{tbl_lower}')",
                         evidence_location=f"{rel_path}:{start_line}",
-                        confidence=ConfidenceStatus.VERIFIED,
+                        confidence=client_conf,
                     )
                 )
 
-        # 2. Diesel ORM table! schema macros
-        # Example:
-        # diesel::table! {
-        #     users (id) {
-        #         id -> Integer,
-        #         name -> Text,
-        #     }
-        # }
+        # 2. Diesel ORM table! schema macros (authoritative local schema definition)
         diesel_table_pattern = re.compile(
-            r"(?:diesel::)?table!\s*\{\s*([a-zA-Z0-9_]+)\s*\(",
+            r"(?:diesel::)?table!\s*\{\s*(?:([a-zA-Z0-9_]+)\.)?([a-zA-Z0-9_]+)\s*\(",
             re.MULTILINE,
         )
         for match in diesel_table_pattern.finditer(text):
-            tbl = match.group(1).lower()
+            schema_name = match.group(1) or "public"
+            tbl = match.group(2).lower()
             start_line = text[: match.start()].count("\n") + 1
-            target_id = f"table:{tbl}"
+            target_id = qualify_entity_id("table", tbl, package_scope, schema_name)
             if target_id not in seen_table_ids:
                 seen_table_ids.add(target_id)
                 entities.append(
@@ -135,6 +146,12 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
                         entity_type=EntityType.TABLE,
                         name=tbl,
                         path=rel_path,
+                        scope=package_scope,
+                        metadata={
+                            "schema": schema_name,
+                            "package_scope": package_scope,
+                            "is_definition": True,
+                        },
                     )
                 )
             rel_id = f"rel:{file_entity_id}:MIGRATES:{tbl}:{start_line}"
@@ -151,7 +168,6 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
             )
 
         # 3. Diesel DSL write queries: insert_into, update, delete
-        # diesel::insert_into(users::table) or insert_into(orders::table)
         diesel_write_pattern = re.compile(
             r"(?:diesel::)?(?:insert_into|update|delete)\s*\(\s*([a-zA-Z0-9_]+)::table\)",
             re.MULTILINE,
@@ -159,7 +175,7 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
         for match in diesel_write_pattern.finditer(text):
             tbl = match.group(1).lower()
             start_line = text[: match.start()].count("\n") + 1
-            target_id = f"table:{tbl}"
+            target_id = qualify_entity_id("table", tbl, package_scope)
             if target_id not in seen_table_ids:
                 seen_table_ids.add(target_id)
                 entities.append(
@@ -167,6 +183,13 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
                         id=target_id,
                         entity_type=EntityType.TABLE,
                         name=tbl,
+                        scope=package_scope,
+                        metadata={
+                            "schema": "public",
+                            "package_scope": package_scope,
+                            "is_definition": False,
+                            "unresolved_owner": not locally_bound,
+                        },
                     )
                 )
             rel_id = f"rel:{file_entity_id}:WRITES_TABLE:{tbl}:{start_line}"
@@ -178,7 +201,7 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
                     rel_type=RelationshipType.WRITES_TABLE,
                     evidence_source=f"diesel_write('{tbl}')",
                     evidence_location=f"{rel_path}:{start_line}",
-                    confidence=ConfidenceStatus.VERIFIED,
+                    confidence=client_conf,
                 )
             )
 
@@ -190,7 +213,7 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
         for match in diesel_read_pattern.finditer(text):
             tbl = match.group(1).lower()
             start_line = text[: match.start()].count("\n") + 1
-            target_id = f"table:{tbl}"
+            target_id = qualify_entity_id("table", tbl, package_scope)
             if target_id not in seen_table_ids:
                 seen_table_ids.add(target_id)
                 entities.append(
@@ -198,6 +221,13 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
                         id=target_id,
                         entity_type=EntityType.TABLE,
                         name=tbl,
+                        scope=package_scope,
+                        metadata={
+                            "schema": "public",
+                            "package_scope": package_scope,
+                            "is_definition": False,
+                            "unresolved_owner": not locally_bound,
+                        },
                     )
                 )
             rel_id = f"rel:{file_entity_id}:READS_TABLE:{tbl}:{start_line}"
@@ -209,7 +239,7 @@ class RustCrossBoundaryExtractor(BaseCrossBoundaryExtractor):
                     rel_type=RelationshipType.READS_TABLE,
                     evidence_source=f"diesel_read('{tbl}')",
                     evidence_location=f"{rel_path}:{start_line}",
-                    confidence=ConfidenceStatus.VERIFIED,
+                    confidence=client_conf,
                 )
             )
 

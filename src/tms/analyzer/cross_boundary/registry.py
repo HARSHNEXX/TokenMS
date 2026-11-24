@@ -8,6 +8,7 @@ and API client contracts, aggregating multi-layer architectural relationships.
 from typing import List, Tuple
 from tms.analyzer.cross_boundary.api_extractor import APIContractExtractor
 from tms.analyzer.cross_boundary.base import BaseCrossBoundaryExtractor
+from tms.analyzer.cross_boundary.generated_client_extractor import GeneratedClientExtractor
 from tms.analyzer.cross_boundary.sql_extractor import SQLExtractor
 from tms.analyzer.cross_boundary.supabase_extractor import SupabaseExtractor
 from tms.analyzer.cross_boundary.rust_extractor import RustCrossBoundaryExtractor
@@ -27,6 +28,7 @@ class CrossBoundaryRegistry:
             APIContractExtractor(config),
             RustCrossBoundaryExtractor(config),
             DartCrossBoundaryExtractor(config),
+            GeneratedClientExtractor(config),
         ]
 
     def extract_all(

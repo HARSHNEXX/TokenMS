@@ -1,32 +1,32 @@
 # src/tms/evaluation/deep_benchmark.py
 """
 TMS Deep Token Benchmark Suite
-Conducts exhaustive, empirical token savings evaluations across diverse repository
-subsystems, comparing TMS against full-repo dumps, naive whole-subsystem ingestion,
-and whole-file lexical grep matches across multiple token budget tiers.
+Conducts exhaustive, empirical token savings and dual-level retrieval evaluations across
+diverse repository subsystems, comparing TMS against full-repo dumps, naive whole-subsystem
+ingestion, whole-file lexical grep matches, and realistic targeted-search + bounded-read
+baselines across multiple token budget tiers.
 """
 
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set
 
-from tms.analyzer.incremental import IncrementalIndexManager
 from tms.config import TMSConfig
 from tms.context.resolver import TaskContextResolver
 from tms.context.token_budget import TokenBudgetManager
 from tms.evaluation.metrics import (
-    calculate_precision_recall_at_k,
-    calculate_reciprocal_rank,
     calculate_token_savings,
+    compute_dual_level_metrics,
+    extract_ranked_ids,
+    normalize_eval_id,
 )
+from tms.evaluation.targeted_baseline import TargetedSearchBaseline
+from tms.evaluation.task_success import get_config_snapshot
 from tms.gateway.mcp_server import TMSGatewayService
 from tms.retrieval.lexical import LexicalRetriever
-from tms.runtime.cache import ContextResolutionCache
 from tms.storage.database import DatabaseManager
-from tms.storage.ledger import CuratedLedgerManager
-from tms.storage.writer import WriterQueue
 
 
 @dataclass
@@ -37,10 +37,12 @@ class DeepBenchmarkTask:
     query: str
     subsystem_files: List[str]
     expected_symbols: Set[str]
+    expected_files: Optional[Set[str]] = None
+    expected_edges: List[List[str]] = field(default_factory=list)
 
 
 def get_default_deep_tasks() -> List[DeepBenchmarkTask]:
-    """15 comprehensive real-world coding queries spanning every TMS subsystem with expanded multi-symbol ground truth."""
+    """17 comprehensive real-world coding queries spanning every TMS subsystem with expanded multi-symbol ground truth."""
     return [
         DeepBenchmarkTask(
             task_id="DB-01",
@@ -284,7 +286,6 @@ def get_default_deep_tasks() -> List[DeepBenchmarkTask]:
     ]
 
 
-
 class DeepBenchmarkRunner:
     """Orchestrates comprehensive multi-baseline token savings and accuracy benchmarking."""
 
@@ -295,6 +296,7 @@ class DeepBenchmarkRunner:
         self.lexical = LexicalRetriever(config, db_manager)
         self.budget_manager = TokenBudgetManager()
         self.gateway_service = TMSGatewayService(repo_root=config.repo_root)
+        self.targeted_baseline = TargetedSearchBaseline(repo_root=config.repo_root, budget_manager=self.budget_manager)
 
     def calculate_file_tokens(self, rel_path: str) -> int:
         """Calculate token estimate for an entire file from disk."""
@@ -327,6 +329,9 @@ class DeepBenchmarkRunner:
         self,
         tasks: Optional[List[DeepBenchmarkTask]] = None,
         budget_tiers: Optional[List[int]] = None,
+        compact: bool = True,
+        default_budget: int = 2500,
+        include_targeted_baseline: bool = True,
     ) -> Dict[str, Any]:
         """Execute deep multi-tier evaluation."""
         bench_tasks = tasks or get_default_deep_tasks()
@@ -338,6 +343,7 @@ class DeepBenchmarkRunner:
 
         total_subsystem_tokens = 0
         total_lexical_file_tokens = 0
+        total_targeted_tokens = 0
         total_tms_tokens_at_default = 0
 
         for t in bench_tasks:
@@ -359,35 +365,62 @@ class DeepBenchmarkRunner:
                         lex_files.add(parts[1])
             lex_file_tokens = sum(self.calculate_file_tokens(fp) for fp in lex_files) or subsystem_tokens
 
-            # 3. TMS Resolution at Default Budget (2500 tokens) - Cold Resolution
+            # 3. Baseline C: Realistic Targeted Search + Bounded Reads
+            tb_res = None
+            if include_targeted_baseline:
+                tb_res = self.targeted_baseline.run_task(
+                    task_id=t.task_id,
+                    query=t.query,
+                    expected_entities=t.expected_symbols,
+                    expected_files=t.expected_files,
+                    expected_edges=t.expected_edges,
+                )
+                total_targeted_tokens += tb_res.total_tokens
+
+            # 4. TMS Resolution at Default Budget - Cold Resolution
             self.gateway_service.cache.invalidate_all()
             t_start = time.perf_counter()
-            ctx_cold = self.gateway_service.resolve_task_context(t.query, token_budget=2500, compact=True)
+            ctx_cold = self.gateway_service.resolve_task_context(t.query, token_budget=default_budget, compact=compact)
             latency_cold_ms = (time.perf_counter() - t_start) * 1000
 
-            # 4. Cache Hit Latency - Real Tier-1 Gateway Cache Roundtrip
+            # 5. Cache Hit Latency - Real Tier-1 Gateway Cache Roundtrip
             c_start = time.perf_counter()
-            ctx_warm = self.gateway_service.resolve_task_context(t.query, token_budget=2500, compact=True)
+            _ctx_warm = self.gateway_service.resolve_task_context(t.query, token_budget=default_budget, compact=compact)
             latency_cached_ms = (time.perf_counter() - c_start) * 1000
 
             tms_default_tokens = ctx_cold.get("token_estimate", 0)
 
-            # Accuracy Metrics
+            # Dual-level Accuracy Metrics preserving exact rank order
             selected_ents = ctx_cold.get("selected_entities", [])
-            retrieved_ids = [e["symbol_id"] for e in selected_ents if "symbol_id" in e]
-            retrieved_ids += [e["entity_id"] for e in selected_ents if "entity_id" in e]
-            p, r = calculate_precision_recall_at_k(retrieved_ids, t.expected_symbols, k=5)
-            mrr = calculate_reciprocal_rank(retrieved_ids, t.expected_symbols)
+            relationships = ctx_cold.get("relationships", [])
+            norm_exp_symbols = {normalize_eval_id(s) for s in t.expected_symbols}
+            dual = compute_dual_level_metrics(
+                selected_entities=selected_ents,
+                expected_entities=norm_exp_symbols,
+                expected_files=t.expected_files,
+                relationships=relationships,
+                expected_edges=t.expected_edges,
+                derive_files_from_entities=True,
+            )
+
+            r = dual["entity_recall@5"] if dual["entity_recall@5"] is not None else 1.0
+            mrr = dual["entity_mrr"] if dual["entity_mrr"] is not None else 1.0
 
             # Savings Computations
             savings_vs_subsystem = calculate_token_savings(subsystem_tokens, tms_default_tokens)
             savings_vs_lexical = calculate_token_savings(lex_file_tokens, tms_default_tokens)
             savings_vs_repo = calculate_token_savings(repo_dump_tokens, tms_default_tokens)
+            savings_vs_targeted = (
+                calculate_token_savings(tb_res.total_tokens, tms_default_tokens)
+                if tb_res is not None
+                else None
+            )
 
-            # 5. Multi-Budget Scaling Profile
+            # 6. Multi-Budget Scaling Profile (invalidate cache instead of mutating query text)
             budget_scaling: Dict[str, Dict[str, int]] = {}
             for b in tiers:
-                ctx_tiered = self.gateway_service.resolve_task_context(f"{t.query} [budget={b}]", token_budget=b, compact=True)
+                self.gateway_service.cache.invalidate_all()
+                ctx_tiered = self.gateway_service.resolve_task_context(t.query, token_budget=b, compact=compact)
                 budget_scaling[f"budget_{b}"] = {
                     "allocated_cap": b,
                     "actual_tokens": ctx_tiered.get("token_estimate", 0),
@@ -401,7 +434,7 @@ class DeepBenchmarkRunner:
             total_lexical_file_tokens += lex_file_tokens
             total_tms_tokens_at_default += tms_default_tokens
 
-            task_reports.append({
+            report_row: Dict[str, Any] = {
                 "task_id": t.task_id,
                 "domain": t.domain,
                 "query": t.query,
@@ -412,39 +445,91 @@ class DeepBenchmarkRunner:
                 "savings_vs_subsystem_pct": savings_vs_subsystem,
                 "savings_vs_lexical_pct": savings_vs_lexical,
                 "savings_vs_repo_pct": savings_vs_repo,
-                "recall@5": round(r, 2),
-                "mrr": round(mrr, 2),
+                "recall@5": round(r, 4),
+                "mrr": round(mrr, 4),
+                "entity_recall@5": dual["entity_recall@5"],
+                "entity_mrr": dual["entity_mrr"],
+                "entity_r_precision": dual["entity_r_precision"],
+                "entity_first_relevant_rank": dual["entity_first_relevant_rank"],
+                "file_recall@5": dual["file_recall@5"],
+                "file_mrr": dual["file_mrr"],
+                "file_r_precision": dual["file_r_precision"],
+                "file_first_relevant_rank": dual["file_first_relevant_rank"],
+                "dependency_chain_coverage": dual["dependency_chain_coverage"]["coverage"],
+                "ranked_entities": extract_ranked_ids(selected_ents, level="entity"),
+                "ranked_files": extract_ranked_ids(selected_ents, level="file"),
                 "latency_cold_ms": round(latency_cold_ms, 2),
                 "latency_cached_ms": round(latency_cached_ms, 3),
                 "cache_speedup_factor": round(max(1.0, latency_cold_ms / max(0.001, latency_cached_ms)), 1),
                 "budget_scaling": budget_scaling,
-            })
+            }
+            if tb_res is not None:
+                report_row["targeted_baseline_tokens"] = tb_res.total_tokens
+                report_row["savings_vs_targeted_pct"] = savings_vs_targeted
+                report_row["targeted_file_recall@5"] = tb_res.metrics.get("file_recall@5")
+                report_row["targeted_file_mrr"] = tb_res.metrics.get("file_mrr")
+                report_row["targeted_read_attempts"] = tb_res.read_attempts
+                report_row["targeted_repeated_reads"] = tb_res.repeated_reads
+
+            task_reports.append(report_row)
 
         overall_savings_vs_subsystem = calculate_token_savings(total_subsystem_tokens, total_tms_tokens_at_default)
         overall_savings_vs_lexical = calculate_token_savings(total_lexical_file_tokens, total_tms_tokens_at_default)
         overall_savings_vs_repo = calculate_token_savings(repo_dump_tokens * len(bench_tasks), total_tms_tokens_at_default)
+        overall_savings_vs_targeted = (
+            calculate_token_savings(total_targeted_tokens, total_tms_tokens_at_default)
+            if include_targeted_baseline
+            else None
+        )
 
         domain_summary = {
             dom: round(sum(vals) / len(vals), 2) for dom, vals in domain_savings.items()
         }
 
+        cfg_snapshot = get_config_snapshot(
+            self.gateway_service.config,
+            compact=compact,
+            token_budget=default_budget,
+        )
+
+        file_recalls = [r["file_recall@5"] for r in task_reports if r["file_recall@5"] is not None]
+        file_mrrs = [r["file_mrr"] for r in task_reports if r["file_mrr"] is not None]
+        tb_file_recalls = [r["targeted_file_recall@5"] for r in task_reports if r.get("targeted_file_recall@5") is not None]
+
+        overall_summary: Dict[str, Any] = {
+            "total_tms_tokens": total_tms_tokens_at_default,
+            "total_subsystem_tokens": total_subsystem_tokens,
+            "total_lexical_tokens": total_lexical_file_tokens,
+            "savings_vs_subsystem_pct": overall_savings_vs_subsystem,
+            "savings_vs_lexical_pct": overall_savings_vs_lexical,
+            "savings_vs_repo_dump_pct": overall_savings_vs_repo,
+            "average_compression_ratio": round(total_subsystem_tokens / max(1, total_tms_tokens_at_default), 2),
+            "average_recall@5": round(sum(r["recall@5"] for r in task_reports) / len(task_reports), 4),
+            "average_mrr": round(sum(r["mrr"] for r in task_reports) / len(task_reports), 4),
+            "average_entity_recall@5": round(sum(r["recall@5"] for r in task_reports) / len(task_reports), 4),
+            "average_entity_mrr": round(sum(r["mrr"] for r in task_reports) / len(task_reports), 4),
+            "average_file_recall@5": round(sum(file_recalls) / len(file_recalls), 4) if file_recalls else None,
+            "average_file_mrr": round(sum(file_mrrs) / len(file_mrrs), 4) if file_mrrs else None,
+            "average_dependency_chain_coverage": round(
+                sum(r["dependency_chain_coverage"] for r in task_reports) / len(task_reports), 4
+            ),
+            "average_cold_latency_ms": round(sum(r["latency_cold_ms"] for r in task_reports) / len(task_reports), 2),
+            "average_cache_speedup": round(sum(r["cache_speedup_factor"] for r in task_reports) / len(task_reports), 1),
+        }
+        if include_targeted_baseline:
+            overall_summary["total_targeted_tokens"] = total_targeted_tokens
+            overall_summary["savings_vs_targeted_pct"] = overall_savings_vs_targeted
+            overall_summary["targeted_average_file_recall@5"] = (
+                round(sum(tb_file_recalls) / len(tb_file_recalls), 4) if tb_file_recalls else None
+            )
+
         return {
             "evaluation_title": "TMS Deep Token Savings & Precision Benchmark",
             "tasks_evaluated": len(bench_tasks),
+            "ordering_mode": cfg_snapshot["ordering_mode"],
+            "config_snapshot": cfg_snapshot,
             "repo_full_dump_tokens": repo_dump_tokens,
-            "overall_summary": {
-                "total_tms_tokens": total_tms_tokens_at_default,
-                "total_subsystem_tokens": total_subsystem_tokens,
-                "total_lexical_tokens": total_lexical_file_tokens,
-                "savings_vs_subsystem_pct": overall_savings_vs_subsystem,
-                "savings_vs_lexical_pct": overall_savings_vs_lexical,
-                "savings_vs_repo_dump_pct": overall_savings_vs_repo,
-                "average_compression_ratio": round(total_subsystem_tokens / max(1, total_tms_tokens_at_default), 2),
-                "average_recall@5": round(sum(r["recall@5"] for r in task_reports) / len(task_reports), 2),
-                "average_mrr": round(sum(r["mrr"] for r in task_reports) / len(task_reports), 2),
-                "average_cold_latency_ms": round(sum(r["latency_cold_ms"] for r in task_reports) / len(task_reports), 2),
-                "average_cache_speedup": round(sum(r["cache_speedup_factor"] for r in task_reports) / len(task_reports), 1),
-            },
+            "overall_summary": overall_summary,
             "domain_savings_breakdown": domain_summary,
             "tasks": task_reports,
         }

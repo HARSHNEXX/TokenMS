@@ -14,6 +14,7 @@ import numpy as np
 import sqlite3
 
 from tms.config import TMSConfig
+from tms.runtime.cache import read_index_generation_from_conn
 from tms.storage.database import DatabaseManager
 
 logger = logging.getLogger("tms.retrieval.semantic")
@@ -59,6 +60,24 @@ class SemanticRetriever:
         self._model = None
         self._model_loaded = False
         self._cached_embeddings: Optional[Tuple[List[str], np.ndarray]] = None
+        self._cached_state: Optional[Tuple[int, int, Optional[str]]] = None
+
+    def invalidate_cache(self) -> None:
+        """Clear cached in-memory embeddings so subsequent queries reload from SQLite."""
+        self._cached_embeddings = None
+        self._cached_state = None
+
+    def _get_db_embedding_state(self, conn: sqlite3.Connection) -> Tuple[int, int, Optional[str]]:
+        gen = read_index_generation_from_conn(conn)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_ts FROM entity_embeddings"
+            ).fetchone()
+            cnt = int(row["cnt"]) if row and row["cnt"] is not None else 0
+            max_ts = row["max_ts"] if row else None
+            return (gen, cnt, max_ts)
+        except sqlite3.Error:
+            return (gen, 0, None)
 
     def _load_model(self) -> Any:
         global _SHARED_MODEL, _SHARED_MODEL_LOADED
@@ -143,7 +162,7 @@ class SemanticRetriever:
                     )
                     indexed_count += 1
             # Invalidate memory cache on new writes
-            self._cached_embeddings = None
+            self.invalidate_cache()
             return indexed_count
         except sqlite3.Error as e:
             logger.error("Failed to persist entity embeddings: %s", e)
@@ -153,14 +172,16 @@ class SemanticRetriever:
 
     def _load_stored_embeddings(self) -> Tuple[List[str], np.ndarray]:
         """Load stored entity embeddings from SQLite into memory for fast CPU matrix multiply."""
-        if self._cached_embeddings is not None:
-            return self._cached_embeddings
-
         conn = self.db_manager.get_connection()
         try:
+            current_state = self._get_db_embedding_state(conn)
+            if self._cached_embeddings is not None and self._cached_state == current_state:
+                return self._cached_embeddings
+
             rows = conn.execute("SELECT entity_id, embedding_blob FROM entity_embeddings").fetchall()
             if not rows:
                 self._cached_embeddings = ([], np.zeros((0, 256), dtype=np.float32))
+                self._cached_state = current_state
                 return self._cached_embeddings
 
             entity_ids = []
@@ -178,6 +199,7 @@ class SemanticRetriever:
                 matrix = np.zeros((0, 256), dtype=np.float32)
 
             self._cached_embeddings = (entity_ids, matrix)
+            self._cached_state = current_state
             return self._cached_embeddings
         finally:
             conn.close()

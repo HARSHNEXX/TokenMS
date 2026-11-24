@@ -6,9 +6,12 @@ Personalized PageRank (PPR) directly over SQLite relationships.
 
 import math
 from collections import defaultdict, deque
+from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 import sqlite3
+from tms.analyzer.ownership import detect_package_scope, parse_scoped_entity_id
 from tms.config import TMSConfig
+from tms.runtime.cache import read_index_generation, read_index_generation_from_conn
 from tms.storage.database import DatabaseManager
 
 
@@ -19,10 +22,74 @@ class GraphTraversalEngine:
         self.config = config
         self.db_manager = db_manager
         self._cached_adj: Optional[Dict[str, Set[str]]] = None
+        self._cached_generation: Optional[int] = None
 
     def invalidate_cache(self) -> None:
         """Invalidate in-memory adjacency cache upon database indexing changes."""
         self._cached_adj = None
+        self._cached_generation = None
+
+    def _infer_package_scope(
+        self, node_id: str, evidence_location: Optional[str] = None
+    ) -> Optional[str]:
+        repo_root = getattr(self.config, "repo_root", None)
+        if node_id.startswith("file:"):
+            return detect_package_scope(node_id[5:], repo_root=repo_root)
+        if node_id.startswith("sym:") and ":" in node_id[4:]:
+            rel_path = node_id[4:].split(":", 1)[0]
+            return detect_package_scope(rel_path, repo_root=repo_root)
+        if node_id.startswith(("table:", "rpc:", "api:", "policy:", "col:")):
+            parsed = parse_scoped_entity_id(node_id)
+            pkg = parsed.get("package_scope")
+            if pkg:
+                return pkg
+        if evidence_location:
+            rel_path = evidence_location.split(":", 1)[0]
+            if rel_path:
+                return detect_package_scope(rel_path, repo_root=repo_root)
+        return None
+
+    def _extract_file_path(
+        self, node_id: str, evidence_location: Optional[str] = None
+    ) -> Optional[str]:
+        if node_id.startswith("file:"):
+            return node_id[5:]
+        if node_id.startswith("sym:") and ":" in node_id[4:]:
+            return node_id[4:].split(":", 1)[0]
+        if evidence_location:
+            return evidence_location.split(":", 1)[0] or None
+        return None
+
+    def _resolve_bare_symbol_file(
+        self,
+        candidate_files: List[str],
+        preferred_pkg: Optional[str],
+        caller_file: Optional[str] = None,
+    ) -> Optional[str]:
+        if not candidate_files:
+            return None
+        ordered = sorted(set(candidate_files))
+        if len(ordered) == 1:
+            return ordered[0]
+        if caller_file and caller_file in ordered:
+            return caller_file
+        repo_root = getattr(self.config, "repo_root", None)
+        if preferred_pkg:
+            pkg_matches = [
+                fp for fp in ordered
+                if detect_package_scope(fp, repo_root=repo_root) == preferred_pkg
+            ]
+            if pkg_matches:
+                return pkg_matches[0]
+            if preferred_pkg != "root":
+                root_matches = [
+                    fp for fp in ordered
+                    if detect_package_scope(fp, repo_root=repo_root) == "root"
+                ]
+                if len(root_matches) == 1:
+                    return root_matches[0]
+                return None
+        return ordered[0]
 
     def get_neighbors(
         self,
@@ -48,14 +115,14 @@ class GraphTraversalEngine:
                     queries.append(
                         (
                             """
-                            SELECT target_id AS neighbor, rel_type, evidence_source, 'out' AS dir
+                            SELECT target_id AS neighbor, rel_type, evidence_source, evidence_location, 'out' AS dir
                             FROM relationships
                             WHERE source_id = ?
                               AND (rel_type != 'IMPORTS' OR target_id LIKE 'file:%')
                               AND target_id NOT LIKE 'module:%'
                               AND target_id NOT LIKE 'call_target:%'
                             UNION ALL
-                            SELECT target_id AS neighbor, rel_type, evidence_text AS evidence_source, 'out' AS dir
+                            SELECT target_id AS neighbor, rel_type, evidence_text AS evidence_source, evidence_location, 'out' AS dir
                             FROM learned_relationships
                             WHERE source_id = ?
                               AND status = 'active'
@@ -69,14 +136,14 @@ class GraphTraversalEngine:
                     queries.append(
                         (
                             """
-                            SELECT source_id AS neighbor, rel_type, evidence_source, 'in' AS dir
+                            SELECT source_id AS neighbor, rel_type, evidence_source, evidence_location, 'in' AS dir
                             FROM relationships
                             WHERE target_id = ?
                               AND (rel_type != 'IMPORTS' OR source_id LIKE 'file:%')
                               AND source_id NOT LIKE 'module:%'
                               AND source_id NOT LIKE 'call_target:%'
                             UNION ALL
-                            SELECT source_id AS neighbor, rel_type, evidence_text AS evidence_source, 'in' AS dir
+                            SELECT source_id AS neighbor, rel_type, evidence_text AS evidence_source, evidence_location, 'in' AS dir
                             FROM learned_relationships
                             WHERE target_id = ?
                               AND status = 'active'
@@ -92,13 +159,21 @@ class GraphTraversalEngine:
                     for row in rows:
                         neighbor = row["neighbor"]
                         rel_type = row["rel_type"]
+                        ev_loc = row["evidence_location"]
                         if neighbor.startswith("sym:") and ":" not in neighbor[4:]:
-                            sym_row = conn.execute(
-                                "SELECT file_path FROM symbols WHERE name = ? AND file_path IS NOT NULL LIMIT 1",
+                            sym_rows = conn.execute(
+                                "SELECT file_path FROM symbols WHERE name = ? AND file_path IS NOT NULL ORDER BY file_path",
                                 (neighbor[4:],)
-                            ).fetchone()
-                            if sym_row and sym_row["file_path"]:
-                                neighbor = f"file:{sym_row['file_path']}"
+                            ).fetchall()
+                            caller_pkg = self._infer_package_scope(current_id, ev_loc)
+                            caller_file = self._extract_file_path(current_id, ev_loc)
+                            resolved_fp = self._resolve_bare_symbol_file(
+                                [sr["file_path"] for sr in sym_rows],
+                                preferred_pkg=caller_pkg,
+                                caller_file=caller_file,
+                            )
+                            if resolved_fp:
+                                neighbor = f"file:{resolved_fp}"
                             else:
                                 continue
                         results.append({
@@ -126,32 +201,32 @@ class GraphTraversalEngine:
         if not seed_scores:
             return {}
 
-        if self._cached_adj is not None:
+        current_gen = read_index_generation(self.db_manager)
+        if self._cached_adj is not None and self._cached_generation == current_gen:
             adj = self._cached_adj
         else:
             conn = self.db_manager.get_connection()
             try:
                 # Build adjacency representation for graph, excluding external module super-hubs,
-                # synthetic call targets, while dynamically grounding bare symbols to declaring files
+                # synthetic call targets, while dynamically grounding bare symbols to package-scoped files
                 adj = defaultdict(set)
                 sym_rows = conn.execute(
-                    "SELECT name, file_path FROM symbols WHERE file_path IS NOT NULL AND kind IN ('class', 'function', 'variable', 'method')"
+                    "SELECT name, file_path FROM symbols WHERE file_path IS NOT NULL AND kind IN ('class', 'function', 'variable', 'method') ORDER BY file_path"
                 ).fetchall()
-                sym_to_file = {}
+                sym_to_files: Dict[str, List[str]] = defaultdict(list)
                 for sr in sym_rows:
-                    if sr["name"] not in sym_to_file:
-                        sym_to_file[sr["name"]] = sr["file_path"]
+                    sym_to_files[sr["name"]].append(sr["file_path"])
 
                 rows = conn.execute(
                     """
-                    SELECT source_id, target_id FROM relationships
+                    SELECT source_id, target_id, evidence_location FROM relationships
                     WHERE (rel_type != 'IMPORTS' OR target_id LIKE 'file:%')
                       AND target_id NOT LIKE 'module:%'
                       AND source_id NOT LIKE 'module:%'
                       AND target_id NOT LIKE 'call_target:%'
                       AND source_id NOT LIKE 'call_target:%'
                     UNION
-                    SELECT source_id, target_id FROM learned_relationships
+                    SELECT source_id, target_id, evidence_location FROM learned_relationships
                     WHERE status = 'active'
                       AND target_id NOT LIKE 'module:%'
                       AND source_id NOT LIKE 'module:%'
@@ -160,17 +235,40 @@ class GraphTraversalEngine:
                     """
                 ).fetchall()
                 for r in rows:
-                    src, tgt = r["source_id"], r["target_id"]
-                    if src.startswith("sym:") and ":" not in src[4:]:
-                        bare_s = src[4:]
-                        if bare_s in sym_to_file:
-                            src = f"file:{sym_to_file[bare_s]}"
+                    src, tgt, ev_loc = r["source_id"], r["target_id"], r["evidence_location"]
+                    src_is_bare = src.startswith("sym:") and ":" not in src[4:]
+                    tgt_is_bare = tgt.startswith("sym:") and ":" not in tgt[4:]
+
+                    preferred_pkg = None
+                    caller_file = None
+                    if ev_loc:
+                        preferred_pkg = self._infer_package_scope("", ev_loc)
+                        caller_file = ev_loc.split(":", 1)[0] or None
+                    if not preferred_pkg and not src_is_bare:
+                        preferred_pkg = self._infer_package_scope(src)
+                        caller_file = caller_file or self._extract_file_path(src)
+                    if not preferred_pkg and not tgt_is_bare:
+                        preferred_pkg = self._infer_package_scope(tgt)
+                        caller_file = caller_file or self._extract_file_path(tgt)
+
+                    if src_is_bare:
+                        resolved_src = self._resolve_bare_symbol_file(
+                            sym_to_files.get(src[4:], []),
+                            preferred_pkg=preferred_pkg,
+                            caller_file=caller_file,
+                        )
+                        if resolved_src:
+                            src = f"file:{resolved_src}"
                         else:
                             continue
-                    if tgt.startswith("sym:") and ":" not in tgt[4:]:
-                        bare_t = tgt[4:]
-                        if bare_t in sym_to_file:
-                            tgt = f"file:{sym_to_file[bare_t]}"
+                    if tgt_is_bare:
+                        resolved_tgt = self._resolve_bare_symbol_file(
+                            sym_to_files.get(tgt[4:], []),
+                            preferred_pkg=preferred_pkg,
+                            caller_file=caller_file,
+                        )
+                        if resolved_tgt:
+                            tgt = f"file:{resolved_tgt}"
                         else:
                             continue
 
@@ -178,6 +276,7 @@ class GraphTraversalEngine:
                         adj[src].add(tgt)
                         adj[tgt].add(src)  # Treat undirected for general relevance propagation
                 self._cached_adj = adj
+                self._cached_generation = read_index_generation_from_conn(conn)
             finally:
                 conn.close()
 

@@ -1,6 +1,6 @@
 # TokenMS Architecture & System Specification
 
-> **Version:** 1.0.0  
+> **Version:** 1.0.1  
 > **Classification:** Local-First Code-Intelligence & Context Management System  
 > **Status:** Production Release  
 
@@ -86,14 +86,17 @@ A dedicated worker thread processes all database writes through a serialized que
 
 ## 3. Standard MCP Interface
 
-TMS exposes 8 standardized Model Context Protocol tools:
+TMS exposes 11 standardized Model Context Protocol tools:
 
 | Tool | Description |
 | :--- | :--- |
-| `resolve_task_context` | Primary entry point generating token-budgeted, evidence-backed context. |
+| `resolve_task_context` | Primary entry point generating token-budgeted, evidence-backed context with dependency and schema diagnostics. |
 | `query` | Targeted graph inspection for callers, symbols, and relationship neighbors. |
 | `batch` | Multi-query execution in a single round-trip. |
 | `edit` | AST-verified symbol replacement supporting safe buffers and atomic disk writes. |
+| `batch_edit` | Transactional two-phase multi-symbol replacement with preflight and rollback. |
+| `outline` | Bounded structural file outline without reading the full file body. |
+| `read_range` | Bounded follow-up read of an exact symbol or line range. |
 | `validate` | Test and linter execution with compressed failure reporting. |
 | `record_outcome` | Telemetry logging to reinforce verified symbols in episodic memory. |
 | `reconcile_knowledge` | Incremental re-indexing and ledger synchronization. |

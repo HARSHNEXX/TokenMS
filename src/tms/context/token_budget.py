@@ -20,6 +20,57 @@ class TokenBudgetManager:
             return 0
         return max(1, (len(text) + 3) // 4)
 
+    @staticmethod
+    def reserved_relationship_floor(budget: TokenBudget) -> int:
+        """
+        Compute the non-cannibalizable token floor reserved for relationship edges.
+        Prevents effective_symbols_budget from starving cross-boundary dependency chains.
+        """
+        if budget.total_budget <= 0 or budget.relationships_budget <= 0:
+            return 0
+        # Cap at 40% of total_budget in case of custom oversized relationship budgets,
+        # while preserving the full allocated relationships_budget in standard allocations.
+        return min(budget.relationships_budget, max(1, int(budget.total_budget * 0.40)))
+
+    @classmethod
+    def minimum_dependency_chain_reservation(
+        cls,
+        budget: TokenBudget,
+        chain_hops: int = 2,
+        tokens_per_edge: int = 55,
+    ) -> int:
+        """
+        Compute the minimum token reservation required to retain a multi-hop
+        dependency chain (e.g. service -> table -> policy or frontend -> API -> backend)
+        without exceeding total_budget.
+        """
+        if budget.total_budget <= 0:
+            return 0
+        rel_floor = cls.reserved_relationship_floor(budget)
+        chain_need = max(0, chain_hops) * max(1, tokens_per_edge)
+        bounded_chain = min(chain_need, max(rel_floor, int(budget.total_budget * 0.35)))
+        return min(budget.total_budget, max(rel_floor, bounded_chain))
+
+    @classmethod
+    def effective_symbols_budget(
+        cls,
+        budget: TokenBudget,
+        used_features_tokens: int = 0,
+        used_tests_tokens: int = 0,
+    ) -> int:
+        """
+        Compute effective symbols budget allowing unused feature/test headroom to be
+        reclaimed without ever cannibalizing the reserved relationship floor.
+        """
+        if budget.symbols_budget > budget.total_budget:
+            # Explicit caller override for pre-trimming ingestion (final clamp enforces total_budget)
+            return budget.symbols_budget
+        rel_floor = cls.reserved_relationship_floor(budget)
+        feat_reserve = min(budget.features_budget, max(used_features_tokens, budget.features_budget // 3))
+        test_reserve = min(budget.tests_budget, max(used_tests_tokens, budget.tests_budget // 3))
+        non_rel_ceiling = max(0, budget.total_budget - rel_floor - feat_reserve - test_reserve)
+        return max(min(budget.symbols_budget, max(0, budget.total_budget - rel_floor)), non_rel_ceiling)
+
     def allocate_budget(self, total_budget: int, intent: TaskIntent) -> TokenBudget:
         """Adaptively allocate token budget portions based on task intent."""
         if intent == TaskIntent.DATABASE_CHANGE:
