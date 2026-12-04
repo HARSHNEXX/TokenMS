@@ -152,9 +152,17 @@ def test_v2_core_mcp_surface_alphabetical_and_toon_reduction(gateway_service):
     assert hyd_cached["cache_hit"] is True
 
     disc = gateway_service.discover_tools("outline")
-    assert any(t["tool"] == "outline" for t in disc["tools"])
+    assert "outline" in disc["toon"]
+    assert "tools" not in disc
     disp = gateway_service.dispatch("get_status", {})
     assert disp["tms_version"] == "2.0.0"
+
+    # 4. Loop guard activates in MCP wrappers on repeated calls/errors
+    rtc_tool = core_server._tool_manager.get_tool("resolve_task_context").fn
+    r1 = json.loads(rtc_tool(task_query="Calculate total", session_id="mcp-loop-s1"))
+    assert "loop_guard_warning" not in r1
+    r2 = json.loads(rtc_tool(task_query="Calculate total", session_id="mcp-loop-s1"))
+    assert "LOOP_DETECTED" in r2.get("loop_guard_warning", "")
 
     patch_res = gateway_service.apply_patches([
         {

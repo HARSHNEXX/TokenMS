@@ -187,19 +187,19 @@ resolve_task_context("Add retry logic to the payment processor")
 
 ## Standard MCP Tools
 
-In v2 (`tms serve`), TMS exposes a minimal, strictly alphabetical **7-tool core surface** (with `workspace_root` isolation and `instructions` behavioral contract) to eliminate per-turn schema bloat and preserve online KV-cache prefixes:
+In v2 (`tms serve` / `create_mcp_server(core_only=True)` default), TMS exposes a minimal, strictly alphabetical **7-tool core surface** with minified JSON wire serialization, slimmed `*_json` parameter schemas, non-duplicated TOON responses, active `SessionLoopGuard` protection, `workspace_root` isolation, and an `instructions` behavioral contract:
 
 | Core Tool | Purpose | Primary Inputs |
 | :--- | :--- | :--- |
-| `apply_patches` | Transactional two-phase multi-file/multi-symbol AST edit | `edits_json`, `unsaved_buffers_json`, `write_to_disk`, `workspace_root` |
-| `discover_tools` | On-demand TOON catalog of secondary graph/outline/memory tools | `intent`, `workspace_root` |
+| `apply_patches` | Transactional two-phase multi-file/multi-symbol AST edit with loop guard | `edits_json`, `unsaved_buffers_json`, `write_to_disk`, `session_id`, `workspace_root` |
+| `discover_tools` | On-demand TOON-only catalog of secondary graph/outline/memory tools | `intent`, `workspace_root` |
 | `dispatch` | Route secondary tool calls (`query`, `outline`, `read_range`, `trace_symbol`, `validate`, `record_outcome`, `reconcile_knowledge`, `get_status`, `expand_toon`) | `tool`, `args_json`, `workspace_root` |
-| `get_job_summary` | Fetch async job status and <=400-token distilled errors + source snippets | `job_id`, `max_tokens`, `workspace_root` |
-| `hydrate_symbols` | Batch-read exact symbol bodies with mtime-checked Tier 1 cache & TOON summary | `ids_json`, `max_lines`, `workspace_root` |
-| `resolve_task_context` | Turn 1 bootstrap + Zone A/B prefix-stable context & delta ledger resolution | `task_query`, `token_budget`, `session_id`, `workspace_root` |
+| `get_job_summary` | Fetch async job status and <=400-token distilled errors + source snippets with loop guard | `job_id`, `max_tokens`, `session_id`, `workspace_root` |
+| `hydrate_symbols` | Batch-read exact symbol bodies (`items`) with mtime-checked Tier 1 cache | `ids_json`, `max_lines`, `workspace_root` |
+| `resolve_task_context` | Turn 1 bootstrap + Zone A/B prefix-stable context, delta ledger, and loop guard | `task_query`, `token_budget`, `session_id`, `semantic_hints_json`, `target_layers_json`, `workspace_root` |
 | `start_job` | Spawn long-running test/build commands asynchronously | `cmd`, `workspace_root` |
 
-*(For legacy integrations, `create_mcp_server(service, core_only=False)` still exposes all 18 tools in alphabetical order.)*
+*(For legacy integrations, `create_mcp_server(service, core_only=False)` exposes all 18 tools in alphabetical order.)*
 
 ---
 

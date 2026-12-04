@@ -29,7 +29,6 @@ from tms.context.resolver import TaskContextResolver
 from tms.editing.patcher import SafeSymbolPatcher
 from tms.gateway.toon_serializer import expand_toon_ref, to_toon
 from tms.learning.bypass import FiveStrikeBypassManager
-from tms.learning.bypass import FiveStrikeBypassManager
 from tms.learning.dynamic_graph import DynamicRelationshipManager
 from tms.learning.failure_recovery import FailureRecoveryEngine
 from tms.learning.feedback_logger import RetrievalFeedbackLogger
@@ -382,13 +381,10 @@ class TMSGatewayService:
                 "status": read_res.get("status", "unknown"),
             })
 
-        toon_block = to_toon(summary_rows, fields=["sym", "path", "lines", "status"], label="hydrated")
         result = {
             "status": "ok",
             "count": len(items),
             "items": items,
-            "toon": toon_block["toon"],
-            "toon_ref_id": toon_block["ref_id"],
             "cache_hit": False,
         }
         if not unsaved_buffers:
@@ -407,7 +403,6 @@ class TMSGatewayService:
         toon_block = to_toon(rows, fields=["dir", "src", "rel", "tgt"], label="edges")
         return {
             "target_id": target_id,
-            "edges": rows,
             "toon": toon_block["toon"],
             "toon_ref_id": toon_block["ref_id"],
             "truncated": toon_block["truncated"],
@@ -450,7 +445,6 @@ class TMSGatewayService:
         filtered = [c for c in catalog if not q or q in c["tool"].lower() or q in c["purpose"].lower()] or catalog
         toon_block = to_toon(filtered, fields=["tool", "purpose", "args"], label="tools")
         return {
-            "tools": filtered,
             "toon": toon_block["toon"],
             "toon_ref_id": toon_block["ref_id"],
         }
@@ -937,7 +931,7 @@ V2_MCP_INSTRUCTIONS = (
 
 def create_mcp_server(
     service: Optional[TMSGatewayService] = None,
-    core_only: bool = False,
+    core_only: bool = True,
 ) -> MCPServer:
     """Creates and configures an MCP server exposing TMS tools in deterministic alphabetical order."""
     srv = service or TMSGatewayService()
@@ -947,6 +941,31 @@ def create_mcp_server(
         global_workspaces_root=srv.config.global_workspaces_root,
     )
     server = MCPServer("tms", instructions=V2_MCP_INSTRUCTIONS)
+
+    def _dumps(obj: Any) -> str:
+        return json.dumps(obj, separators=(",", ":"))
+
+    def _check_loop_guard(
+        svc: TMSGatewayService,
+        session_id: Optional[str],
+        tool_name: str,
+        target: str,
+        error_text: str = "",
+    ) -> Optional[str]:
+        if not session_id and not error_text:
+            return None
+        try:
+            guard = svc.loop_guard.record_and_check(
+                session_id=session_id or "default",
+                tool_name=tool_name,
+                target=target,
+                error_text=error_text,
+            )
+            if guard.get("loop_detected"):
+                return guard.get("directive")
+        except Exception:
+            pass
+        return None
 
     def _log_tool(
         svc: TMSGatewayService,
@@ -975,39 +994,37 @@ def create_mcp_server(
         task_query: str,
         token_budget: int = 4000,
         compact: bool = False,
-        unsaved_buffers: Optional[Dict[str, str]] = None,
         unsaved_buffers_json: Optional[str] = None,
         force_bypass: bool = False,
         session_id: Optional[str] = None,
-        semantic_hints: Optional[List[str]] = None,
         semantic_hints_json: Optional[str] = None,
-        target_layers: Optional[List[str]] = None,
         target_layers_json: Optional[str] = None,
         workspace_root: Optional[str] = None,
     ) -> str:
         """Primary context retrieval tool. Invoke this first for any user coding task, feature, or bug report to get evidence-backed architecture, enclosing classes, and implementation source code."""
         svc = pool.get_service(workspace_root)
-        buffers = unsaved_buffers
-        if not buffers and unsaved_buffers_json:
+        buffers = None
+        if unsaved_buffers_json:
             try:
                 buffers = json.loads(unsaved_buffers_json)
             except Exception:
                 buffers = None
 
-        hints = semantic_hints
-        if not hints and semantic_hints_json:
+        hints = None
+        if semantic_hints_json:
             try:
                 hints = json.loads(semantic_hints_json)
             except Exception:
                 hints = None
 
-        layers = target_layers
-        if not layers and target_layers_json:
+        layers = None
+        if target_layers_json:
             try:
                 layers = json.loads(target_layers_json)
             except Exception:
                 layers = None
 
+        loop_directive = _check_loop_guard(svc, session_id, "resolve_task_context", task_query)
         res = svc.resolve_task_context(
             task_query,
             token_budget,
@@ -1018,13 +1035,17 @@ def create_mcp_server(
             semantic_hints=hints,
             target_layers=layers,
         )
-        out = json.dumps(res, indent=2)
+        if loop_directive:
+            res["loop_guard_warning"] = loop_directive
+            res.setdefault("uncertainties", []).insert(0, loop_directive)
+        out = _dumps(res)
         _log_tool(
             svc,
             "resolve_task_context",
             out,
             session_id=session_id,
             cache_tier_hit="tier1" if res.get("cache_hit") else "miss",
+            loop_guard_triggered=bool(loop_directive),
         )
         return out
 
@@ -1038,7 +1059,7 @@ def create_mcp_server(
         """Execute bounded structured inspection query (callers, symbol, feature_files, neighbors)."""
         svc = pool.get_service(workspace_root)
         res = svc.query(query_type, target_id, limit)
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "query", out)
         return out
 
@@ -1051,7 +1072,7 @@ def create_mcp_server(
         except Exception:
             queries = []
         res = svc.batch(queries)
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "batch", out)
         return out
 
@@ -1062,15 +1083,14 @@ def create_mcp_server(
         new_symbol_code: str,
         expected_ast_fingerprint: str = "",
         scope: str = "",
-        unsaved_buffers: Optional[Dict[str, str]] = None,
         unsaved_buffers_json: Optional[str] = None,
         write_to_disk: Optional[bool] = None,
         workspace_root: Optional[str] = None,
     ) -> str:
         """Perform safe symbol-aware edit after checking AST preconditions, supporting live in-memory buffers."""
         svc = pool.get_service(workspace_root)
-        buffers = unsaved_buffers
-        if not buffers and unsaved_buffers_json:
+        buffers = None
+        if unsaved_buffers_json:
             try:
                 buffers = json.loads(unsaved_buffers_json)
             except Exception:
@@ -1084,17 +1104,25 @@ def create_mcp_server(
             unsaved_buffers=buffers,
             write_to_disk=write_to_disk,
         )
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "edit", out)
         return out
 
     @server.tool()
-    def validate(test_command: str = "", workspace_root: Optional[str] = None) -> str:
+    def validate(test_command: str = "", session_id: Optional[str] = None, workspace_root: Optional[str] = None) -> str:
         """Run validation command and return compressed failure report."""
         svc = pool.get_service(workspace_root)
         res = svc.validate(test_command)
-        out = json.dumps(res, indent=2)
-        _log_tool(svc, "validate", out)
+        loop_directive = None
+        if res.get("status") != "passed" and res.get("exit_code", 0) != 0:
+            err_sig = "|".join(str(x) for x in (res.get("unique_errors") or [res.get("message", "failed")]))
+            loop_directive = _check_loop_guard(svc, session_id, "validate", test_command or "pytest", error_text=err_sig)
+            if loop_directive:
+                res["loop_guard_warning"] = loop_directive
+                if "summary_text" in res:
+                    res["summary_text"] = f"{loop_directive}\n{res['summary_text']}"
+        out = _dumps(res)
+        _log_tool(svc, "validate", out, session_id=session_id, loop_guard_triggered=bool(loop_directive))
         return out
 
     @server.tool()
@@ -1155,7 +1183,7 @@ def create_mcp_server(
             verified_entity_ids=v_entities,
             verified_files=v_files,
         )
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "record_outcome", out, session_id=task_id)
         return out
 
@@ -1164,7 +1192,7 @@ def create_mcp_server(
         """Refresh stale indexes and synchronize curated JSONL ledger."""
         svc = pool.get_service(workspace_root)
         res = svc.reconcile_knowledge()
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "reconcile_knowledge", out)
         return out
 
@@ -1173,7 +1201,7 @@ def create_mcp_server(
         """Return diagnostic health and indexing statistics."""
         svc = pool.get_service(workspace_root)
         res = svc.get_status()
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "get_status", out)
         return out
 
@@ -1201,7 +1229,7 @@ def create_mcp_server(
             max_tokens=max_tokens,
             use_cache=use_cache,
         )
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(
             svc,
             "outline",
@@ -1238,7 +1266,7 @@ def create_mcp_server(
             max_lines=max_lines,
             unsaved_buffers=buffers,
         )
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "read_range", out)
         return out
 
@@ -1254,7 +1282,7 @@ def create_mcp_server(
         try:
             edits = json.loads(edits_json)
         except Exception as exc:
-            return json.dumps({"status": "error", "message": f"Invalid edits_json: {exc}"}, indent=2)
+            return _dumps({"status": "error", "message": f"Invalid edits_json: {exc}"})
         buffers = None
         if unsaved_buffers_json:
             try:
@@ -1262,7 +1290,7 @@ def create_mcp_server(
             except Exception:
                 buffers = None
         res = svc.batch_edit(edits=edits, unsaved_buffers=buffers, write_to_disk=write_to_disk)
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "batch_edit", out)
         return out
 
@@ -1273,7 +1301,7 @@ def create_mcp_server(
         max_lines: int = 200,
         workspace_root: Optional[str] = None,
     ) -> str:
-        """Batch-read exact symbol bodies by canonical symbol_id with mtime-checked caching and TOON summary."""
+        """Batch-read exact symbol bodies by canonical symbol_id with mtime-checked caching."""
         svc = pool.get_service(workspace_root)
         try:
             ids = json.loads(ids_json) if ids_json.strip().startswith("[") else [x.strip() for x in ids_json.split(",") if x.strip()]
@@ -1286,7 +1314,7 @@ def create_mcp_server(
             except Exception:
                 buffers = None
         res = svc.hydrate_symbols(ids=ids, unsaved_buffers=buffers, max_lines=max_lines)
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "hydrate_symbols", out, cache_tier_hit="tier1" if res.get("cache_hit") else "miss")
         return out
 
@@ -1295,6 +1323,7 @@ def create_mcp_server(
         edits_json: str,
         unsaved_buffers_json: Optional[str] = None,
         write_to_disk: Optional[bool] = None,
+        session_id: Optional[str] = None,
         workspace_root: Optional[str] = None,
     ) -> str:
         """Apply multi-file/multi-symbol AST-verified patches in one transactional tool call."""
@@ -1302,16 +1331,31 @@ def create_mcp_server(
         try:
             edits = json.loads(edits_json)
         except Exception as exc:
-            return json.dumps({"status": "error", "message": f"Invalid edits_json: {exc}"}, indent=2)
+            return _dumps({"status": "error", "message": f"Invalid edits_json: {exc}"})
         buffers = None
         if unsaved_buffers_json:
             try:
                 buffers = json.loads(unsaved_buffers_json)
             except Exception:
                 buffers = None
-        res = svc.apply_patches(edits=edits, unsaved_buffers=buffers, write_to_disk=write_to_disk)
-        out = json.dumps(res, indent=2)
-        _log_tool(svc, "apply_patches", out)
+        loop_directive = None
+        try:
+            res = svc.apply_patches(edits=edits, unsaved_buffers=buffers, write_to_disk=write_to_disk)
+        except Exception as exc:
+            loop_directive = _check_loop_guard(svc, session_id, "apply_patches", edits_json, error_text=str(exc))
+            err_payload: Dict[str, Any] = {"status": "error", "message": str(exc)}
+            if loop_directive:
+                err_payload["loop_guard_warning"] = loop_directive
+                err_payload["message"] = f"{loop_directive}\n{exc}"
+            out = _dumps(err_payload)
+            _log_tool(svc, "apply_patches", out, session_id=session_id, loop_guard_triggered=bool(loop_directive))
+            return out
+        if res.get("status") != "applied":
+            loop_directive = _check_loop_guard(svc, session_id, "apply_patches", edits_json, error_text=str(res.get("message", res.get("status"))))
+            if loop_directive:
+                res["loop_guard_warning"] = loop_directive
+        out = _dumps(res)
+        _log_tool(svc, "apply_patches", out, session_id=session_id, loop_guard_triggered=bool(loop_directive))
         return out
 
     @server.tool()
@@ -1319,17 +1363,30 @@ def create_mcp_server(
         """Spawn a long-running command or test suite asynchronously in the background."""
         svc = pool.get_service(workspace_root)
         res = svc.start_job(cmd=cmd)
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "start_job", out)
         return out
 
     @server.tool()
-    def get_job_summary(job_id: str, max_tokens: int = 400, workspace_root: Optional[str] = None) -> str:
+    def get_job_summary(
+        job_id: str,
+        max_tokens: int = 400,
+        session_id: Optional[str] = None,
+        workspace_root: Optional[str] = None,
+    ) -> str:
         """Fetch status and distilled error summary with inline source snippets for a background job."""
         svc = pool.get_service(workspace_root)
         res = svc.get_job_summary(job_id=job_id, max_tokens=max_tokens)
-        out = json.dumps(res, indent=2)
-        _log_tool(svc, "get_job_summary", out)
+        loop_directive = None
+        if res.get("status") == "failed":
+            err_sig = "|".join(str(x) for x in (res.get("distilled_errors") or ["failed"]))
+            loop_directive = _check_loop_guard(svc, session_id, "get_job_summary", job_id, error_text=err_sig)
+            if loop_directive:
+                res["loop_guard_warning"] = loop_directive
+                if "summary_text" in res:
+                    res["summary_text"] = f"{loop_directive}\n{res['summary_text']}"
+        out = _dumps(res)
+        _log_tool(svc, "get_job_summary", out, session_id=session_id, loop_guard_triggered=bool(loop_directive))
         return out
 
     @server.tool()
@@ -1337,7 +1394,7 @@ def create_mcp_server(
         """Discover secondary graph, outline, memory, and schema tools in compact TOON format."""
         svc = pool.get_service(workspace_root)
         res = svc.discover_tools(intent=intent)
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, "discover_tools", out)
         return out
 
@@ -1352,9 +1409,9 @@ def create_mcp_server(
         try:
             parsed_args = json.loads(args_json) if args_json else {}
         except Exception as exc:
-            return json.dumps({"status": "error", "message": f"Invalid args_json: {exc}"}, indent=2)
+            return _dumps({"status": "error", "message": f"Invalid args_json: {exc}"})
         res = svc.dispatch(tool=tool, args=parsed_args)
-        out = json.dumps(res, indent=2)
+        out = _dumps(res)
         _log_tool(svc, f"dispatch:{tool}", out)
         return out
 

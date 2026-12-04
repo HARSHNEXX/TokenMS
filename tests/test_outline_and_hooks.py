@@ -536,7 +536,7 @@ def test_gateway_outline_read_range_batch_edit_and_buffer_transition(tmp_path):
     service.reconcile_knowledge()
 
     # 1. MCP tools outline & read_range preserved alongside original 8 tools
-    server = create_mcp_server(service)
+    server = create_mcp_server(service, core_only=False)
     tool_names = set(server._tool_manager._tools.keys())
     for expected_tool in (
         "resolve_task_context", "query", "batch", "edit", "validate",
