@@ -71,6 +71,16 @@ class TokenBudgetManager:
         non_rel_ceiling = max(0, budget.total_budget - rel_floor - feat_reserve - test_reserve)
         return max(min(budget.symbols_budget, max(0, budget.total_budget - rel_floor)), non_rel_ceiling)
 
+    @staticmethod
+    def allocate_two_zone_budget(total_budget: int) -> Dict[str, int]:
+        """Partition total budget into immutable Zone A prefix ceiling and append-only Zone B suffix budget."""
+        safe_total = max(0, int(total_budget))
+        zone_a = int(safe_total * 0.30)
+        return {
+            "zone_a_budget": zone_a,
+            "zone_b_budget": max(0, safe_total - zone_a),
+        }
+
     def allocate_budget(self, total_budget: int, intent: TaskIntent) -> TokenBudget:
         """Adaptively allocate token budget portions based on task intent."""
         if intent == TaskIntent.DATABASE_CHANGE:

@@ -176,7 +176,8 @@ def _handle_hook_cli(args: argparse.Namespace, repo_root: Path) -> int:
 def main():
     parser = argparse.ArgumentParser(description="TMS - Token Management System")
     parser.add_argument("-v", "--version", action="version", version=f"tms {__version__}")
-    parser.add_argument("--repo-root", type=str, default=None, help="Root directory of target repository (defaults to current working directory)")
+    parser.add_argument("--repo-root", "--workspace-root", dest="repo_root", type=str, default=None, help="Root directory of target repository (defaults to current working directory)")
+    parser.add_argument("--global-workspace", action="store_true", default=False, help="Store SQLite DB, caches, and logs under ~/.tokenms/workspaces/<repo_hash>/")
     subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
 
     # Standalone fast commands (no SQLite/Model2Vec startup)
@@ -264,7 +265,10 @@ def main():
     from tms.gateway.mcp_server import TMSGatewayService, create_mcp_server
     from tms.knowledge.markdown_export import MarkdownExporter
 
-    service = TMSGatewayService(repo_root=target_root)
+    service = TMSGatewayService(
+        repo_root=target_root,
+        use_global_workspace=bool(getattr(args, "global_workspace", False)),
+    )
 
     if args.command == "status":
         status = service.get_status()
@@ -403,7 +407,7 @@ def main():
             print(json.dumps(results, indent=2))
 
     elif args.command == "serve":
-        mcp_app = create_mcp_server(service)
+        mcp_app = create_mcp_server(service, core_only=True)
         mcp_app.run()
 
     else:

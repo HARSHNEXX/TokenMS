@@ -468,4 +468,17 @@ class SafeSymbolPatcher:
             "rollback_failures": [],
         }
 
+    def apply_patches(
+        self,
+        edits: List[Dict[str, Any]],
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+        write_to_disk: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Convenience alias for transactional multi-file/multi-symbol batch patching."""
+        return self.apply_symbol_replacements_batch(
+            edits=edits,
+            unsaved_buffers=unsaved_buffers,
+            write_to_disk=write_to_disk,
+        )
+
 

@@ -203,3 +203,6 @@ class ResolvedTaskContext(BaseModel):
     stop_reason: str = "base_budget_sufficient"
     freshness: str = "fresh"
     diagnostics_ref: Optional[str] = None
+    zone_a_prefix: str = ""
+    zone_b_suffix: str = ""
+    bootstrap_playbook: Optional[str] = None

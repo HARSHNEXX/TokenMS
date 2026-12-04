@@ -4,10 +4,10 @@
 > Compress context, prevent exploratory rediscovery loops, and bridge architectural disconnects across Python, TypeScript, Rust, and Flutter (Dart).
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Version: 1.0.1](https://img.shields.io/badge/Version-1.0.1-blue.svg)](pyproject.toml)
+[![Version: 2.0.0](https://img.shields.io/badge/Version-2.0.0-blue.svg)](pyproject.toml)
 [![Python: 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP-green.svg)](https://modelcontextprotocol.io/)
-[![Tests: Passing](https://img.shields.io/badge/Tests-174%20Passing-brightgreen.svg)]()
+[![Tests: Passing](https://img.shields.io/badge/Tests-186%20Passing-brightgreen.svg)]()
 [![Contributions Welcome](https://img.shields.io/badge/Contributions-Welcome-brightgreen.svg)](CONTRIBUTING.md)
 ![GitHub forks](https://img.shields.io/github/forks/HARSHNEXX/TokenMS?style=social)
 
@@ -49,6 +49,8 @@ The root cause: agents are optimized for chat, not for navigating large codebase
 * **Transactional AST Patching & Outlines:** Supports TOCTOU-hardened single-symbol edits, two-phase preflight/rollback `batch_edit`, standalone zero-index `tms outline` / `tms read` CLI commands, optional PreToolUse outline-first host hooks, and optional configurable helper-delegation verification.
 * **Local-First & Zero Cloud Cost:** Runs entirely on your CPU using SQLite with Write-Ahead Logging (WAL) and local Model2Vec embeddings. No external API keys or cloud dependencies required.
 * **Adaptive Token Budget Controller:** Dynamically scales context from 1,200 to 4,000 tokens based on query complexity and multi-channel candidate consensus.
+* **v2 Tandem KV-Cache & Delta Ledger:** Partitions output into an immutable sorted Zone A static prefix (with Turn 1 inline playbook) and append-only Zone B suffix, deduplicates unchanged symbols across turns via SQLite `session_symbol_ledger`, and halts retry loops via `session_loop_guard`.
+* **Global Multi-Project Isolation & Async Job Runner:** Routes any `workspace_root` to isolated `~/.tokenms/workspaces/<repo_hash>/` storage, serializes uniform arrays in compact TOON format, and runs long commands asynchronously (`start_job` / `get_job_summary`) with a <=400-token universal log distiller.
 
 ---
 
@@ -182,21 +184,19 @@ resolve_task_context("Add retry logic to the payment processor")
 
 ## Standard MCP Tools
 
-TMS exposes 11 standardized tools over stdio:
+In v2 (`tms serve`), TMS exposes a minimal, strictly alphabetical **7-tool core surface** (with `workspace_root` isolation and `instructions` behavioral contract) to eliminate per-turn schema bloat and preserve online KV-cache prefixes:
 
-| Tool | Purpose | Primary Inputs |
+| Core Tool | Purpose | Primary Inputs |
 | :--- | :--- | :--- |
-| `resolve_task_context` | Primary agent entry point for evidence-backed context | `task_query`, `token_budget`, `compact`, `semantic_hints`, `target_layers`, `unsaved_buffers` |
-| `query` | Targeted AST symbol and relationship inspection | `query_type` (`callers`, `symbol`, `neighbors`, `feature_files`), `target_id` |
-| `batch` | Runs multiple queries in a single round-trip | `queries_json` (list of query dicts) |
-| `edit` | AST-verified symbol replacement (safe buffer and disk) | `rel_path`, `symbol_name`, `new_symbol_code`, `expected_ast_fingerprint` |
-| `batch_edit` | Transactional two-phase multi-symbol edit with preflight & rollback | `edits_json`, `unsaved_buffers_json`, `write_to_disk` |
-| `outline` | Bounded structural outline without loading full file bodies | `file_path`, `max_symbols`, `max_tokens`, `use_cache` |
-| `read_range` | Bounded follow-up read of an exact symbol or line range | `file_path`, `symbol_id` / `symbol_name` / `start_line` & `end_line` |
-| `validate` | Safe test or linter execution with output compression | `test_command` (`pytest`, `npm test`, `ruff`, `mypy`, `tsc`) |
-| `record_outcome` | Reinforces verified symbols and vocabulary in memory | `task_id`, `phase`, `observed_error`, `status`, `verified_files` |
-| `reconcile_knowledge` | Re-indexes repository, prunes stale entries, syncs ledger | _None_ |
-| `get_status` | Returns index health, file counts, and WAL stats | _None_ |
+| `apply_patches` | Transactional two-phase multi-file/multi-symbol AST edit | `edits_json`, `unsaved_buffers_json`, `write_to_disk`, `workspace_root` |
+| `discover_tools` | On-demand TOON catalog of secondary graph/outline/memory tools | `intent`, `workspace_root` |
+| `dispatch` | Route secondary tool calls (`query`, `outline`, `read_range`, `trace_symbol`, `validate`, `record_outcome`, `reconcile_knowledge`, `get_status`, `expand_toon`) | `tool`, `args_json`, `workspace_root` |
+| `get_job_summary` | Fetch async job status and <=400-token distilled errors + source snippets | `job_id`, `max_tokens`, `workspace_root` |
+| `hydrate_symbols` | Batch-read exact symbol bodies with mtime-checked Tier 1 cache & TOON summary | `ids_json`, `max_lines`, `workspace_root` |
+| `resolve_task_context` | Turn 1 bootstrap + Zone A/B prefix-stable context & delta ledger resolution | `task_query`, `token_budget`, `session_id`, `workspace_root` |
+| `start_job` | Spawn long-running test/build commands asynchronously | `cmd`, `workspace_root` |
+
+*(For legacy integrations, `create_mcp_server(service, core_only=False)` still exposes all 18 tools in alphabetical order.)*
 
 ---
 
@@ -312,11 +312,11 @@ python scripts/benchmark_external_repo.py --repo-root /path/to/your/project
 ## Development & Testing
 
 ```bash
-# Run all unit and integration tests (174 tests)
+# Run all unit and integration tests (186 tests)
 pytest
 
-# Run specific subsystem tests
-pytest tests/test_knapsack_assembly.py tests/test_pathway_engine.py tests/test_outline_and_hooks.py
+# Run v2 tandem cache, delta ledger, job distiller, and KV simulation tests
+pytest tests/test_workspace_isolation.py tests/test_delta_ledger_and_loops.py tests/test_async_jobs_and_distiller.py tests/test_kv_prefix_simulation.py
 ```
 
 ---

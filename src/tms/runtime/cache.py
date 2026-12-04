@@ -5,10 +5,13 @@ Caches context resolutions and structured query results with TTL expiration
 and content-hash invalidation on source file modifications.
 """
 
+import hashlib
+import json
+from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 
 def read_index_generation_from_conn(conn: sqlite3.Connection) -> int:
@@ -140,3 +143,87 @@ class ContextResolutionCache:
     def size(self) -> int:
         with self._lock:
             return len(self._cache)
+
+
+def make_tool_cache_key(
+    tool_name: str,
+    canonical_args: Dict[str, Any],
+    file_paths: Optional[Iterable[str]] = None,
+    repo_root: Optional[Path] = None,
+) -> str:
+    """Compute sha256(tool_name + canonical_args + file_mtimes) for Tier 1 exact tool caching."""
+    mtimes: Dict[str, Optional[int]] = {}
+    for fp in sorted({str(p).replace("\\", "/") for p in (file_paths or []) if p}):
+        p_obj = Path(fp)
+        if not p_obj.is_absolute() and repo_root is not None:
+            p_obj = Path(repo_root) / fp
+        try:
+            mtimes[fp] = p_obj.stat().st_mtime_ns if p_obj.exists() else None
+        except OSError:
+            mtimes[fp] = None
+
+    payload = json.dumps(
+        {
+            "tool": tool_name,
+            "args": canonical_args,
+            "mtimes": mtimes,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class ToolOutputCache:
+    """Tier 1 exact tool output cache keyed by sha256(tool_name + canonical_args + file_mtimes)."""
+
+    def __init__(self, default_ttl_seconds: int = 300, max_entries: int = 256):
+        self.default_ttl = default_ttl_seconds
+        self.max_entries = max_entries
+        self._lock = threading.RLock()
+        self._entries: Dict[str, Tuple[float, Any]] = {}
+
+    def get(
+        self,
+        tool_name: str,
+        canonical_args: Dict[str, Any],
+        file_paths: Optional[Iterable[str]] = None,
+        repo_root: Optional[Path] = None,
+    ) -> Optional[Any]:
+        key = make_tool_cache_key(tool_name, canonical_args, file_paths=file_paths, repo_root=repo_root)
+        with self._lock:
+            item = self._entries.get(key)
+            if not item:
+                return None
+            expiry, value = item
+            if time.time() > expiry:
+                del self._entries[key]
+                return None
+            return value
+
+    def set(
+        self,
+        tool_name: str,
+        canonical_args: Dict[str, Any],
+        value: Any,
+        file_paths: Optional[Iterable[str]] = None,
+        repo_root: Optional[Path] = None,
+        ttl: Optional[int] = None,
+    ) -> str:
+        key = make_tool_cache_key(tool_name, canonical_args, file_paths=file_paths, repo_root=repo_root)
+        expiry = time.time() + (self.default_ttl if ttl is None else ttl)
+        with self._lock:
+            if key not in self._entries and len(self._entries) >= self.max_entries:
+                oldest = min(self._entries.keys(), key=lambda k: self._entries[k][0])
+                del self._entries[oldest]
+            self._entries[key] = (expiry, value)
+        return key
+
+    def invalidate_all(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._entries)

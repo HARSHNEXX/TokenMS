@@ -5,6 +5,10 @@ Calculates Precision@K, Recall@K, R-Precision, First Relevant Rank, Mean Recipro
 dual-level (entity vs file) metrics, dependency-chain coverage, and token savings percentage.
 """
 
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import threading
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 
@@ -337,3 +341,76 @@ def compute_dual_level_metrics(
         "file_first_relevant_rank": file_metrics["first_relevant_rank"] if file_metrics else None,
         "dependency_chain_coverage": dep_coverage,
     }
+
+
+class TelemetryLogger:
+    """Lightweight thread-safe JSONL telemetry sink for per-call MCP token & cache metrics."""
+
+    def __init__(self, log_path: Path):
+        self.log_path = Path(log_path)
+        self._lock = threading.Lock()
+
+    def log_call(
+        self,
+        *,
+        session_id: Optional[str],
+        workspace_hash: str,
+        tool_name: str,
+        payload_tokens: int,
+        raw_tokens_saved: int = 0,
+        cache_tier_hit: str = "miss",
+        loop_guard_triggered: bool = False,
+    ) -> Dict[str, Any]:
+        """Append a single structured telemetry record to the JSONL sink."""
+        record: Dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "session_id": session_id or "default",
+            "workspace_hash": str(workspace_hash),
+            "tool_name": str(tool_name),
+            "payload_tokens": max(0, int(payload_tokens)),
+            "raw_tokens_saved": max(0, int(raw_tokens_saved)),
+            "cache_tier_hit": str(cache_tier_hit),
+            "loop_guard_triggered": bool(loop_guard_triggered),
+        }
+        line = json.dumps(record, ensure_ascii=False)
+        with self._lock:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        return record
+
+    def read_events(self) -> List[Dict[str, Any]]:
+        """Read all recorded JSONL telemetry events."""
+        if not self.log_path.is_file():
+            return []
+        events: List[Dict[str, Any]] = []
+        for raw_line in self.log_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except Exception:
+                continue
+        return events
+
+    def summarize(self) -> Dict[str, Any]:
+        """Aggregate total calls, payload tokens, tokens saved, cache hits, and loop guards."""
+        events = self.read_events()
+        total_calls = len(events)
+        total_payload = sum(int(e.get("payload_tokens", 0)) for e in events)
+        total_saved = sum(int(e.get("raw_tokens_saved", 0)) for e in events)
+        tier_hits: Dict[str, int] = {}
+        loop_guards = 0
+        for ev in events:
+            tier = str(ev.get("cache_tier_hit", "miss"))
+            tier_hits[tier] = tier_hits.get(tier, 0) + 1
+            if ev.get("loop_guard_triggered"):
+                loop_guards += 1
+        return {
+            "total_calls": total_calls,
+            "total_payload_tokens": total_payload,
+            "total_raw_tokens_saved": total_saved,
+            "cache_tier_hits": tier_hits,
+            "loop_guard_triggered_count": loop_guards,
+        }

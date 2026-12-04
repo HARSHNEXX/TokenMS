@@ -16,6 +16,7 @@ from tms.context.token_budget import TokenBudgetManager
 from tms.models import ResolvedTaskContext, TaskIntent, TokenBudget
 from tms.retrieval.lexical import SOFTWARE_SYNONYMS, STOPWORDS
 from tms.storage.database import DatabaseManager
+from tms.storage.ledger import SessionDeltaLedger
 
 
 class ContextAssembler:
@@ -64,9 +65,19 @@ class ContextAssembler:
         re.IGNORECASE,
     )
 
+    TURN_1_MCP_PLAYBOOK = (
+        "[TMS PLAYBOOK]\n"
+        "- Use hydrate_symbols(ids) instead of full file reads.\n"
+        "- Use trace_symbol(id) instead of git grep.\n"
+        "- Use start_job(cmd) for any command/test expected to run >30s."
+    )
+
     def __init__(self, db_manager: DatabaseManager, budget_manager: TokenBudgetManager):
         self.db_manager = db_manager
         self.budget_manager = budget_manager
+        self._seen_sessions: Set[str] = set()
+        self._session_zone_a_cache: Dict[str, Tuple[str, str]] = {}
+        self.delta_ledger = SessionDeltaLedger(db_manager)
 
     @staticmethod
     def _detect_pkg_scope(file_path: str, repo_root: Optional[Path] = None) -> str:
@@ -368,6 +379,83 @@ class ContextAssembler:
         # 4. Standard symbol slice (with leading decorators/docstrings included)
         return "\n".join(lines[s_idx:e_idx])
 
+    def _build_zone_a_prefix(
+        self,
+        conn: sqlite3.Connection,
+        session_id: Optional[str] = None,
+    ) -> Tuple[str, Optional[str]]:
+        """
+        Build Zone A (Immutable Static Prefix): repository skeleton, module map,
+        and unchanged outlines sorted strictly by (file_path ASC, symbol_id ASC).
+        On Turn 1 of a session_id, embeds the compact MCP Playbook at the end of Zone A
+        and retains it identically on subsequent turns so the KV-cache prefix stays valid.
+        """
+        file_rows = conn.execute(
+            "SELECT path, language, sha256_hash FROM files ORDER BY path ASC"
+        ).fetchall()
+        sym_rows = conn.execute(
+            "SELECT id, file_path, name, kind, signature, start_line, end_line "
+            "FROM symbols ORDER BY file_path ASC, id ASC"
+        ).fetchall()
+
+        skeleton_lines = ["[ZONE A: STATIC REPOSITORY SKELETON]"]
+        for frow in file_rows:
+            skeleton_lines.append(f"FILE {frow['path']} ({frow['language'] or 'unknown'})")
+
+        skeleton_lines.append("[ZONE A: SORTED SYMBOL OUTLINES]")
+        for srow in sym_rows:
+            sig = (srow["signature"] or "").replace("\n", " ").strip()
+            if len(sig) > 120:
+                sig = sig[:117] + "..."
+            skeleton_lines.append(
+                f"{srow['file_path']} | {srow['id']} | {srow['kind']} | L{srow['start_line']}-{srow['end_line']} | {sig}"
+            )
+
+        static_body = "\n".join(skeleton_lines)
+        is_turn_1 = False
+        playbook_text: Optional[str] = None
+
+        if session_id:
+            if session_id not in self._seen_sessions:
+                self._seen_sessions.add(session_id)
+                is_turn_1 = True
+                playbook_text = self.TURN_1_MCP_PLAYBOOK
+            # Always include playbook in Zone A for sessions so Turn 1..N share the exact KV prefix
+            zone_a = f"{static_body}\n{self.TURN_1_MCP_PLAYBOOK}"
+            # Cache by (static_body_digest) so unchanged files are 100% byte-identical
+            self._session_zone_a_cache[session_id] = (static_body, zone_a)
+        else:
+            zone_a = static_body
+
+        return zone_a, (playbook_text if is_turn_1 else None)
+
+    def _build_zone_b_suffix(
+        self,
+        task_query: str,
+        selected_entities: List[Dict[str, Any]],
+        relationships: List[Dict[str, Any]],
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+    ) -> str:
+        """Build Zone B (Append-Only Volatile Suffix) with hydrated bodies, diffs, and query results."""
+        lines = [f"[ZONE B: VOLATILE CONTEXT | query={task_query}]"]
+        for ent in selected_entities:
+            eid = ent.get("symbol_id") or ent.get("entity_id") or ent.get("file_path") or ent.get("name", "")
+            delta_stub = ent.get("delta_stub")
+            if delta_stub:
+                lines.append(delta_stub)
+                continue
+            src = ent.get("source_code")
+            if src:
+                lines.append(f"--- {eid} ---\n{src}")
+            elif ent.get("signature"):
+                lines.append(f"--- {eid} (sig) ---\n{ent['signature']}")
+        if unsaved_buffers:
+            for bpath in sorted(unsaved_buffers.keys()):
+                lines.append(f"[LIVE_BUFFER: {bpath}]")
+        for rel in relationships:
+            lines.append(f"REL {rel.get('source', '')} --{rel.get('rel_type', '')}--> {rel.get('target', '')}")
+        return "\n".join(lines)
+
     def assemble_context(
         self,
         task_query: str,
@@ -377,6 +465,7 @@ class ContextAssembler:
         compact: bool = False,
         unsaved_buffers: Optional[Dict[str, str]] = None,
         target_layers: Optional[List[str]] = None,
+        session_id: Optional[str] = None,
     ) -> ResolvedTaskContext:
         conn = self.db_manager.get_connection()
         buffers = unsaved_buffers or {}
@@ -2538,6 +2627,35 @@ class ContextAssembler:
                         f"Incomplete dependency coverage: omitted {label} under token pressure; follow up with {item['follow_up']}."
                     )
 
+            if session_id:
+                try:
+                    turn_no = self.delta_ledger.next_turn(session_id)
+                    for ent in selected_entities:
+                        src = ent.get("source_code")
+                        if not src:
+                            continue
+                        sym_key = ent.get("symbol_id") or ent.get("entity_id") or ent.get("file_path") or ent.get("name", "")
+                        if not sym_key:
+                            continue
+                        delta = self.delta_ledger.check_and_update(session_id, str(sym_key), src, turn_no=turn_no)
+                        ent["delta_status"] = delta["status"]
+                        if delta["status"] == "unchanged":
+                            ent["source_code"] = delta["stub"]
+                            ent["delta_stub"] = delta["stub"]
+                        elif delta["status"] == "modified":
+                            ent["source_code"] = delta["diff"]
+                    token_est = self.budget_manager.estimate_tokens(_build_payload_text())
+                except Exception:
+                    pass
+
+            zone_a_prefix, bootstrap_playbook = self._build_zone_a_prefix(conn, session_id=session_id)
+            zone_b_suffix = self._build_zone_b_suffix(
+                task_query=task_query,
+                selected_entities=selected_entities,
+                relationships=relationships,
+                unsaved_buffers=buffers,
+            )
+
             return ResolvedTaskContext(
                 task_query=task_query,
                 intent=intent,
@@ -2553,6 +2671,9 @@ class ContextAssembler:
                 coverage_complete=coverage_complete,
                 token_estimate=token_est,
                 freshness="fresh",
+                zone_a_prefix=zone_a_prefix,
+                zone_b_suffix=zone_b_suffix,
+                bootstrap_playbook=bootstrap_playbook,
             )
         finally:
             conn.close()

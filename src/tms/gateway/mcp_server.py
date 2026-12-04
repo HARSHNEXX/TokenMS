@@ -24,9 +24,11 @@ from mcp.server.mcpserver import MCPServer
 from tms import __version__
 from tms.analyzer.incremental import IncrementalIndexManager
 from tms.analyzer.outline import OutlineExtractor, read_symbol_or_range as read_symbol_or_range_helper
-from tms.config import TMSConfig
+from tms.config import TMSConfig, compute_workspace_hash
 from tms.context.resolver import TaskContextResolver
 from tms.editing.patcher import SafeSymbolPatcher
+from tms.gateway.toon_serializer import expand_toon_ref, to_toon
+from tms.learning.bypass import FiveStrikeBypassManager
 from tms.learning.bypass import FiveStrikeBypassManager
 from tms.learning.dynamic_graph import DynamicRelationshipManager
 from tms.learning.failure_recovery import FailureRecoveryEngine
@@ -36,11 +38,12 @@ from tms.learning.reranker import LearnedReranker
 from tms.memory.failures import ProceduralMemoryManager
 from tms.memory.promotion import MemoryPromotionEngine
 from tms.models import CuratedRecord
-from tms.runtime.cache import ContextResolutionCache
+from tms.runtime.cache import ContextResolutionCache, ToolOutputCache
 from tms.runtime.health import RuntimeHealthMonitor
+from tms.runtime.jobs import BackgroundJobManager
 from tms.runtime.reconciliation import ReconciliationCoordinator
 from tms.storage.database import DatabaseManager
-from tms.storage.ledger import CuratedLedgerManager
+from tms.storage.ledger import CuratedLedgerManager, SessionLoopGuard
 from tms.storage.writer import WriterQueue
 from tms.validation.output_parser import TerminalOutputCompressor
 
@@ -48,8 +51,17 @@ from tms.validation.output_parser import TerminalOutputCompressor
 class TMSGatewayService:
     """Core runtime engine backing the public MCP tools and CLI operations."""
 
-    def __init__(self, repo_root: Optional[Path] = None):
-        self.config = TMSConfig(repo_root=repo_root or Path.cwd())
+    def __init__(
+        self,
+        repo_root: Optional[Path] = None,
+        use_global_workspace: bool = False,
+        global_workspaces_root: Optional[Path] = None,
+    ):
+        self.config = TMSConfig(
+            repo_root=repo_root or Path.cwd(),
+            use_global_workspace=use_global_workspace,
+            global_workspaces_root=global_workspaces_root,
+        )
         self.db_manager = DatabaseManager(self.config)
         self.db_manager.initialize_schema()
 
@@ -62,6 +74,11 @@ class TMSGatewayService:
         self._active_unsaved_buffer_overlay = False
         self.memory_manager = ProceduralMemoryManager(self.config, self.writer_queue)
         self.output_compressor = TerminalOutputCompressor()
+        from tms.evaluation.metrics import TelemetryLogger
+        self.telemetry = TelemetryLogger(self.config.logs_dir / "telemetry.jsonl")
+        self.tool_cache = ToolOutputCache()
+        self.loop_guard = SessionLoopGuard(self.db_manager)
+        self.job_manager = BackgroundJobManager(self.config)
 
         # Phase 6-8 integrations
         self.cache = ContextResolutionCache(db_manager=self.db_manager)
@@ -306,6 +323,204 @@ class TMSGatewayService:
             config=self.config,
             extractor=self.outline_extractor,
         )
+
+    def hydrate_symbols(
+        self,
+        ids: List[str],
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+        max_lines: int = 200,
+    ) -> Dict[str, Any]:
+        """Batch-read exact symbol bodies by canonical symbol_id, using Tier 1 mtime cache."""
+        clean_ids = [str(i).strip() for i in (ids or []) if str(i).strip()]
+        if not unsaved_buffers:
+            file_hints = [sid.split(":")[1] for sid in clean_ids if sid.startswith("sym:") and len(sid.split(":")) >= 3]
+            cached = self.tool_cache.get("hydrate_symbols", {"ids": clean_ids, "max_lines": max_lines}, file_paths=file_hints, repo_root=self.config.repo_root)
+            if cached is not None:
+                res = dict(cached)
+                res["cache_hit"] = True
+                return res
+
+        items: List[Dict[str, Any]] = []
+        summary_rows: List[Dict[str, Any]] = []
+        file_hints_set: List[str] = []
+
+        for sid in clean_ids:
+            if sid.startswith("sym:") and len(sid.split(":")) >= 3:
+                _, rel_fp, sym_name = sid.split(":", 2)
+                file_hints_set.append(rel_fp)
+                read_res = self.read_symbol_or_range(
+                    file_path=rel_fp,
+                    symbol_id=sid,
+                    symbol_name=sym_name,
+                    max_lines=max_lines,
+                    unsaved_buffers=unsaved_buffers,
+                )
+            else:
+                # Look up symbol in SQLite
+                conn = self.db_manager.get_connection()
+                try:
+                    row = conn.execute("SELECT file_path, name FROM symbols WHERE id = ? OR name = ? LIMIT 1", (sid, sid)).fetchone()
+                finally:
+                    conn.close()
+                if row:
+                    file_hints_set.append(row["file_path"])
+                    read_res = self.read_symbol_or_range(
+                        file_path=row["file_path"],
+                        symbol_id=sid if sid.startswith("sym:") else None,
+                        symbol_name=row["name"],
+                        max_lines=max_lines,
+                        unsaved_buffers=unsaved_buffers,
+                    )
+                else:
+                    read_res = {"status": "not_found", "symbol_id": sid}
+
+            items.append(read_res)
+            summary_rows.append({
+                "sym": sid,
+                "path": read_res.get("file_path", ""),
+                "lines": f"{read_res.get('start_line', 0)}-{read_res.get('end_line', 0)}",
+                "status": read_res.get("status", "unknown"),
+            })
+
+        toon_block = to_toon(summary_rows, fields=["sym", "path", "lines", "status"], label="hydrated")
+        result = {
+            "status": "ok",
+            "count": len(items),
+            "items": items,
+            "toon": toon_block["toon"],
+            "toon_ref_id": toon_block["ref_id"],
+            "cache_hit": False,
+        }
+        if not unsaved_buffers:
+            self.tool_cache.set("hydrate_symbols", {"ids": clean_ids, "max_lines": max_lines}, result, file_paths=file_hints_set, repo_root=self.config.repo_root)
+        return result
+
+    def trace_symbol(self, target_id: str, limit: int = 20) -> Dict[str, Any]:
+        """Trace callers and graph neighbors for a symbol in TOON tabular format."""
+        callers = self.query("callers", target_id=target_id, limit=limit).get("results", [])
+        neighbors = self.query("neighbors", target_id=target_id, limit=limit).get("results", [])
+        rows: List[Dict[str, Any]] = []
+        for c in callers:
+            rows.append({"dir": "caller", "src": c.get("source_id", ""), "rel": c.get("rel_type", "CALLS"), "tgt": target_id})
+        for n in neighbors:
+            rows.append({"dir": n.get("direction", "out"), "src": n.get("source_id", ""), "rel": n.get("rel_type", ""), "tgt": n.get("target_id", "")})
+        toon_block = to_toon(rows, fields=["dir", "src", "rel", "tgt"], label="edges")
+        return {
+            "target_id": target_id,
+            "edges": rows,
+            "toon": toon_block["toon"],
+            "toon_ref_id": toon_block["ref_id"],
+            "truncated": toon_block["truncated"],
+        }
+
+    def apply_patches(
+        self,
+        edits: List[Dict[str, Any]],
+        unsaved_buffers: Optional[Dict[str, str]] = None,
+        write_to_disk: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Transactional multi-file/multi-symbol batch patcher."""
+        return self.batch_edit(edits=edits, unsaved_buffers=unsaved_buffers, write_to_disk=write_to_disk)
+
+    def start_job(self, cmd: str) -> Dict[str, Any]:
+        """Spawn a background job asynchronously and stream output to workspace jobs/."""
+        return self.job_manager.start_job(cmd, workspace_root=self.config.repo_root)
+
+    def get_job_summary(self, job_id: str, max_tokens: int = 400) -> Dict[str, Any]:
+        """Return distilled status and inline error snippets for an async job."""
+        return self.job_manager.get_job_summary(job_id, max_tokens=max_tokens)
+
+    def discover_tools(self, intent: str = "") -> Dict[str, Any]:
+        """On-demand catalog of secondary TMS tools routable via dispatch(tool, args)."""
+        catalog = [
+            {"tool": "query", "purpose": "Targeted AST symbol/caller/neighbor inspection", "args": "query_type;target_id;limit"},
+            {"tool": "batch", "purpose": "Run multiple structured queries in one call", "args": "queries"},
+            {"tool": "outline", "purpose": "Bounded structural file outline", "args": "file_path;max_symbols;max_tokens"},
+            {"tool": "read_range", "purpose": "Bounded symbol or line-range file read", "args": "file_path;symbol_name;start_line;end_line"},
+            {"tool": "edit", "purpose": "Single-symbol AST-verified replacement", "args": "rel_path;symbol_name;new_symbol_code"},
+            {"tool": "batch_edit", "purpose": "Two-phase transactional multi-symbol edit", "args": "edits;write_to_disk"},
+            {"tool": "validate", "purpose": "Run approved test/lint command synchronously", "args": "test_command"},
+            {"tool": "record_outcome", "purpose": "Record verified fix/outcome into memory ledger", "args": "task_id;phase;observed_error;status"},
+            {"tool": "reconcile_knowledge", "purpose": "Re-index repository and sync JSONL ledger", "args": "none"},
+            {"tool": "get_status", "purpose": "Return index health and WAL statistics", "args": "none"},
+            {"tool": "trace_symbol", "purpose": "Trace callers and graph neighbors in TOON", "args": "target_id;limit"},
+            {"tool": "expand_toon", "purpose": "Expand truncated TOON ref_id payload", "args": "ref_id"},
+        ]
+        q = (intent or "").strip().lower()
+        filtered = [c for c in catalog if not q or q in c["tool"].lower() or q in c["purpose"].lower()] or catalog
+        toon_block = to_toon(filtered, fields=["tool", "purpose", "args"], label="tools")
+        return {
+            "tools": filtered,
+            "toon": toon_block["toon"],
+            "toon_ref_id": toon_block["ref_id"],
+        }
+
+    def dispatch(self, tool: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Route an on-demand secondary tool call by name."""
+        a = dict(args or {})
+        t = (tool or "").strip()
+        if t == "query":
+            return self.query(str(a.get("query_type", "")), str(a.get("target_id", "")), int(a.get("limit", 20)))
+        if t == "batch":
+            return self.batch(list(a.get("queries", [])))
+        if t == "outline":
+            return self.get_file_outline(
+                file_path=str(a.get("file_path", "")),
+                unsaved_buffers=a.get("unsaved_buffers"),
+                max_symbols=int(a.get("max_symbols", 120)),
+                max_tokens=int(a.get("max_tokens", 2000)),
+                use_cache=bool(a.get("use_cache", True)),
+            )
+        if t == "read_range":
+            return self.read_symbol_or_range(
+                file_path=str(a.get("file_path", "")),
+                symbol_id=a.get("symbol_id"),
+                symbol_name=a.get("symbol_name"),
+                start_line=a.get("start_line"),
+                end_line=a.get("end_line"),
+                max_lines=int(a.get("max_lines", 200)),
+                unsaved_buffers=a.get("unsaved_buffers"),
+            )
+        if t == "edit":
+            return self.edit(
+                rel_path=str(a.get("rel_path", "")),
+                symbol_name=str(a.get("symbol_name", "")),
+                new_symbol_code=str(a.get("new_symbol_code", "")),
+                expected_ast_fingerprint=str(a.get("expected_ast_fingerprint", "")),
+                scope=str(a.get("scope", "")),
+                unsaved_buffers=a.get("unsaved_buffers"),
+                write_to_disk=a.get("write_to_disk"),
+            )
+        if t == "batch_edit":
+            return self.batch_edit(
+                edits=list(a.get("edits", [])),
+                unsaved_buffers=a.get("unsaved_buffers"),
+                write_to_disk=a.get("write_to_disk"),
+            )
+        if t == "validate":
+            return self.validate(str(a.get("test_command", "")))
+        if t == "record_outcome":
+            return self.record_outcome(
+                task_id=str(a.get("task_id", "")),
+                phase=str(a.get("phase", "")),
+                observed_error=str(a.get("observed_error", "")),
+                verified_root_cause=str(a.get("verified_root_cause", "")),
+                fix_applied=str(a.get("fix_applied", "")),
+                status=str(a.get("status", "observed")),
+                task_query=a.get("task_query"),
+                verified_entity_ids=a.get("verified_entity_ids"),
+                verified_files=a.get("verified_files"),
+            )
+        if t == "reconcile_knowledge":
+            return self.reconcile_knowledge()
+        if t == "get_status":
+            return self.get_status()
+        if t == "trace_symbol":
+            return self.trace_symbol(str(a.get("target_id", "")), limit=int(a.get("limit", 20)))
+        if t == "expand_toon":
+            ref_id = str(a.get("ref_id", ""))
+            return {"ref_id": ref_id, "records": expand_toon_ref(ref_id)}
+        return {"status": "error", "message": f"Unknown tool '{t}'. Call discover_tools() to list available tools."}
 
     def validate(self, test_command: str = "") -> Dict[str, Any]:
         """Tool 5: Run approved validation commands and compress output without arbitrary shell execution."""
@@ -673,10 +888,87 @@ class TMSGatewayService:
             conn.close()
 
 
-def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
-    """Creates and configures an MCP server exposing the 8 TMS tools."""
+class WorkspaceServicePool:
+    """Thread-safe pool mapping normalized workspace roots to isolated TMSGatewayService instances."""
+
+    def __init__(
+        self,
+        default_service: Optional[TMSGatewayService] = None,
+        use_global_workspace: bool = False,
+        global_workspaces_root: Optional[Path] = None,
+    ):
+        self._default = default_service
+        self._use_global_workspace = use_global_workspace
+        self._global_workspaces_root = global_workspaces_root
+        self._services: Dict[str, TMSGatewayService] = {}
+        if default_service is not None:
+            self._services[default_service.config.workspace_hash] = default_service
+
+    def get_service(self, workspace_root: Optional[str] = None) -> TMSGatewayService:
+        """Return an isolated TMSGatewayService for workspace_root, or the default service."""
+        if not workspace_root or not str(workspace_root).strip():
+            if self._default is None:
+                self._default = TMSGatewayService(
+                    use_global_workspace=self._use_global_workspace,
+                    global_workspaces_root=self._global_workspaces_root,
+                )
+                self._services[self._default.config.workspace_hash] = self._default
+            return self._default
+
+        resolved = Path(workspace_root).expanduser().resolve()
+        ws_hash = compute_workspace_hash(resolved)
+        if ws_hash not in self._services:
+            self._services[ws_hash] = TMSGatewayService(
+                repo_root=resolved,
+                use_global_workspace=True if self._use_global_workspace or (self._default and self._default.config.use_global_workspace) or workspace_root else False,
+                global_workspaces_root=self._global_workspaces_root or (self._default.config.global_workspaces_root if self._default else None),
+            )
+        return self._services[ws_hash]
+
+
+V2_MCP_INSTRUCTIONS = (
+    "1. Call resolve_task_context(task_query, workspace_root) first for any coding task.\n"
+    "2. Use hydrate_symbols(ids, workspace_root) instead of full file reads.\n"
+    "3. Use apply_patches(edits_json, workspace_root) for surgical multi-file edits.\n"
+    "4. Use start_job(cmd, workspace_root) + get_job_summary(job_id) for tests/commands >30s.\n"
+    "5. Use discover_tools(intent) + dispatch(tool, args_json) for secondary graph/memory tools."
+)
+
+
+def create_mcp_server(
+    service: Optional[TMSGatewayService] = None,
+    core_only: bool = False,
+) -> MCPServer:
+    """Creates and configures an MCP server exposing TMS tools in deterministic alphabetical order."""
     srv = service or TMSGatewayService()
-    server = MCPServer("tms")
+    pool = WorkspaceServicePool(
+        default_service=srv,
+        use_global_workspace=srv.config.use_global_workspace,
+        global_workspaces_root=srv.config.global_workspaces_root,
+    )
+    server = MCPServer("tms", instructions=V2_MCP_INSTRUCTIONS)
+
+    def _log_tool(
+        svc: TMSGatewayService,
+        tool_name: str,
+        payload_text: str,
+        session_id: Optional[str] = None,
+        raw_tokens_saved: int = 0,
+        cache_tier_hit: str = "miss",
+        loop_guard_triggered: bool = False,
+    ) -> None:
+        try:
+            svc.telemetry.log_call(
+                session_id=session_id,
+                workspace_hash=svc.config.workspace_hash,
+                tool_name=tool_name,
+                payload_tokens=(len(payload_text) + 3) // 4,
+                raw_tokens_saved=raw_tokens_saved,
+                cache_tier_hit=cache_tier_hit,
+                loop_guard_triggered=loop_guard_triggered,
+            )
+        except Exception:
+            pass
 
     @server.tool()
     def resolve_task_context(
@@ -691,8 +983,10 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
         semantic_hints_json: Optional[str] = None,
         target_layers: Optional[List[str]] = None,
         target_layers_json: Optional[str] = None,
+        workspace_root: Optional[str] = None,
     ) -> str:
         """Primary context retrieval tool. Invoke this first for any user coding task, feature, or bug report to get evidence-backed architecture, enclosing classes, and implementation source code."""
+        svc = pool.get_service(workspace_root)
         buffers = unsaved_buffers
         if not buffers and unsaved_buffers_json:
             try:
@@ -714,7 +1008,7 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
             except Exception:
                 layers = None
 
-        res = srv.resolve_task_context(
+        res = svc.resolve_task_context(
             task_query,
             token_budget,
             compact,
@@ -724,23 +1018,42 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
             semantic_hints=hints,
             target_layers=layers,
         )
-        return json.dumps(res, indent=2)
+        out = json.dumps(res, indent=2)
+        _log_tool(
+            svc,
+            "resolve_task_context",
+            out,
+            session_id=session_id,
+            cache_tier_hit="tier1" if res.get("cache_hit") else "miss",
+        )
+        return out
 
     @server.tool()
-    def query(query_type: str, target_id: str = "", limit: int = 20) -> str:
+    def query(
+        query_type: str,
+        target_id: str = "",
+        limit: int = 20,
+        workspace_root: Optional[str] = None,
+    ) -> str:
         """Execute bounded structured inspection query (callers, symbol, feature_files, neighbors)."""
-        res = srv.query(query_type, target_id, limit)
-        return json.dumps(res, indent=2)
+        svc = pool.get_service(workspace_root)
+        res = svc.query(query_type, target_id, limit)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "query", out)
+        return out
 
     @server.tool()
-    def batch(queries_json: str) -> str:
+    def batch(queries_json: str, workspace_root: Optional[str] = None) -> str:
         """Execute batched structured queries in one request."""
+        svc = pool.get_service(workspace_root)
         try:
             queries = json.loads(queries_json)
         except Exception:
             queries = []
-        res = srv.batch(queries)
-        return json.dumps(res, indent=2)
+        res = svc.batch(queries)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "batch", out)
+        return out
 
     @server.tool()
     def edit(
@@ -752,15 +1065,17 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
         unsaved_buffers: Optional[Dict[str, str]] = None,
         unsaved_buffers_json: Optional[str] = None,
         write_to_disk: Optional[bool] = None,
+        workspace_root: Optional[str] = None,
     ) -> str:
         """Perform safe symbol-aware edit after checking AST preconditions, supporting live in-memory buffers."""
+        svc = pool.get_service(workspace_root)
         buffers = unsaved_buffers
         if not buffers and unsaved_buffers_json:
             try:
                 buffers = json.loads(unsaved_buffers_json)
             except Exception:
                 buffers = None
-        res = srv.edit(
+        res = svc.edit(
             rel_path,
             symbol_name,
             new_symbol_code,
@@ -769,13 +1084,18 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
             unsaved_buffers=buffers,
             write_to_disk=write_to_disk,
         )
-        return json.dumps(res, indent=2)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "edit", out)
+        return out
 
     @server.tool()
-    def validate(test_command: str = "") -> str:
+    def validate(test_command: str = "", workspace_root: Optional[str] = None) -> str:
         """Run validation command and return compressed failure report."""
-        res = srv.validate(test_command)
-        return json.dumps(res, indent=2)
+        svc = pool.get_service(workspace_root)
+        res = svc.validate(test_command)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "validate", out)
+        return out
 
     @server.tool()
     def record_outcome(
@@ -790,8 +1110,10 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
         verified_files_json: Optional[str] = None,
         relationships_json: Optional[str] = None,
         semantic_identities_json: Optional[str] = None,
+        workspace_root: Optional[str] = None,
     ) -> str:
         """Record task outcome or promote verified failure solution, updating retrieval rankings, dynamic relationships, and semantic identities."""
+        svc = pool.get_service(workspace_root)
         v_entities = None
         v_files = None
         v_rels = None
@@ -818,11 +1140,11 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
                 pass
 
         if v_rels:
-            srv.record_learned_relationships(v_rels, session_id=task_id)
+            svc.record_learned_relationships(v_rels, session_id=task_id)
         if v_identities:
-            srv.record_semantic_identities(v_identities, session_id=task_id)
+            svc.record_semantic_identities(v_identities, session_id=task_id)
 
-        res = srv.record_outcome(
+        res = svc.record_outcome(
             task_id=task_id,
             phase=phase,
             observed_error=observed_error,
@@ -833,19 +1155,27 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
             verified_entity_ids=v_entities,
             verified_files=v_files,
         )
-        return json.dumps(res, indent=2)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "record_outcome", out, session_id=task_id)
+        return out
 
     @server.tool()
-    def reconcile_knowledge() -> str:
+    def reconcile_knowledge(workspace_root: Optional[str] = None) -> str:
         """Refresh stale indexes and synchronize curated JSONL ledger."""
-        res = srv.reconcile_knowledge()
-        return json.dumps(res, indent=2)
+        svc = pool.get_service(workspace_root)
+        res = svc.reconcile_knowledge()
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "reconcile_knowledge", out)
+        return out
 
     @server.tool()
-    def get_status() -> str:
+    def get_status(workspace_root: Optional[str] = None) -> str:
         """Return diagnostic health and indexing statistics."""
-        res = srv.get_status()
-        return json.dumps(res, indent=2)
+        svc = pool.get_service(workspace_root)
+        res = svc.get_status()
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "get_status", out)
+        return out
 
     @server.tool()
     def outline(
@@ -854,22 +1184,31 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
         max_tokens: int = 2000,
         use_cache: bool = True,
         unsaved_buffers_json: Optional[str] = None,
+        workspace_root: Optional[str] = None,
     ) -> str:
         """Extract a bounded structural outline for a repository file without reading the full body."""
+        svc = pool.get_service(workspace_root)
         buffers = None
         if unsaved_buffers_json:
             try:
                 buffers = json.loads(unsaved_buffers_json)
             except Exception:
                 buffers = None
-        res = srv.get_file_outline(
+        res = svc.get_file_outline(
             file_path=file_path,
             unsaved_buffers=buffers,
             max_symbols=max_symbols,
             max_tokens=max_tokens,
             use_cache=use_cache,
         )
-        return json.dumps(res, indent=2)
+        out = json.dumps(res, indent=2)
+        _log_tool(
+            svc,
+            "outline",
+            out,
+            cache_tier_hit="tier1" if res.get("cache_hit") else "miss",
+        )
+        return out
 
     @server.tool()
     def read_range(
@@ -880,15 +1219,17 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
         end_line: Optional[int] = None,
         max_lines: int = 200,
         unsaved_buffers_json: Optional[str] = None,
+        workspace_root: Optional[str] = None,
     ) -> str:
         """Perform a bounded follow-up read of an exact symbol or line range in a repository file."""
+        svc = pool.get_service(workspace_root)
         buffers = None
         if unsaved_buffers_json:
             try:
                 buffers = json.loads(unsaved_buffers_json)
             except Exception:
                 buffers = None
-        res = srv.read_symbol_or_range(
+        res = svc.read_symbol_or_range(
             file_path=file_path,
             symbol_id=symbol_id or None,
             symbol_name=symbol_name or None,
@@ -897,15 +1238,19 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
             max_lines=max_lines,
             unsaved_buffers=buffers,
         )
-        return json.dumps(res, indent=2)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "read_range", out)
+        return out
 
     @server.tool()
     def batch_edit(
         edits_json: str,
         unsaved_buffers_json: Optional[str] = None,
         write_to_disk: Optional[bool] = None,
+        workspace_root: Optional[str] = None,
     ) -> str:
         """Perform transactional two-phase multi-symbol replacement across one or more files."""
+        svc = pool.get_service(workspace_root)
         try:
             edits = json.loads(edits_json)
         except Exception as exc:
@@ -916,7 +1261,122 @@ def create_mcp_server(service: Optional[TMSGatewayService] = None) -> MCPServer:
                 buffers = json.loads(unsaved_buffers_json)
             except Exception:
                 buffers = None
-        res = srv.batch_edit(edits=edits, unsaved_buffers=buffers, write_to_disk=write_to_disk)
-        return json.dumps(res, indent=2)
+        res = svc.batch_edit(edits=edits, unsaved_buffers=buffers, write_to_disk=write_to_disk)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "batch_edit", out)
+        return out
+
+    @server.tool()
+    def hydrate_symbols(
+        ids_json: str,
+        unsaved_buffers_json: Optional[str] = None,
+        max_lines: int = 200,
+        workspace_root: Optional[str] = None,
+    ) -> str:
+        """Batch-read exact symbol bodies by canonical symbol_id with mtime-checked caching and TOON summary."""
+        svc = pool.get_service(workspace_root)
+        try:
+            ids = json.loads(ids_json) if ids_json.strip().startswith("[") else [x.strip() for x in ids_json.split(",") if x.strip()]
+        except Exception:
+            ids = []
+        buffers = None
+        if unsaved_buffers_json:
+            try:
+                buffers = json.loads(unsaved_buffers_json)
+            except Exception:
+                buffers = None
+        res = svc.hydrate_symbols(ids=ids, unsaved_buffers=buffers, max_lines=max_lines)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "hydrate_symbols", out, cache_tier_hit="tier1" if res.get("cache_hit") else "miss")
+        return out
+
+    @server.tool()
+    def apply_patches(
+        edits_json: str,
+        unsaved_buffers_json: Optional[str] = None,
+        write_to_disk: Optional[bool] = None,
+        workspace_root: Optional[str] = None,
+    ) -> str:
+        """Apply multi-file/multi-symbol AST-verified patches in one transactional tool call."""
+        svc = pool.get_service(workspace_root)
+        try:
+            edits = json.loads(edits_json)
+        except Exception as exc:
+            return json.dumps({"status": "error", "message": f"Invalid edits_json: {exc}"}, indent=2)
+        buffers = None
+        if unsaved_buffers_json:
+            try:
+                buffers = json.loads(unsaved_buffers_json)
+            except Exception:
+                buffers = None
+        res = svc.apply_patches(edits=edits, unsaved_buffers=buffers, write_to_disk=write_to_disk)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "apply_patches", out)
+        return out
+
+    @server.tool()
+    def start_job(cmd: str, workspace_root: Optional[str] = None) -> str:
+        """Spawn a long-running command or test suite asynchronously in the background."""
+        svc = pool.get_service(workspace_root)
+        res = svc.start_job(cmd=cmd)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "start_job", out)
+        return out
+
+    @server.tool()
+    def get_job_summary(job_id: str, max_tokens: int = 400, workspace_root: Optional[str] = None) -> str:
+        """Fetch status and distilled error summary with inline source snippets for a background job."""
+        svc = pool.get_service(workspace_root)
+        res = svc.get_job_summary(job_id=job_id, max_tokens=max_tokens)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "get_job_summary", out)
+        return out
+
+    @server.tool()
+    def discover_tools(intent: str = "", workspace_root: Optional[str] = None) -> str:
+        """Discover secondary graph, outline, memory, and schema tools in compact TOON format."""
+        svc = pool.get_service(workspace_root)
+        res = svc.discover_tools(intent=intent)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, "discover_tools", out)
+        return out
+
+    @server.tool()
+    def dispatch(
+        tool: str,
+        args_json: str = "{}",
+        workspace_root: Optional[str] = None,
+    ) -> str:
+        """Invoke a secondary TMS tool discovered via discover_tools(intent)."""
+        svc = pool.get_service(workspace_root)
+        try:
+            parsed_args = json.loads(args_json) if args_json else {}
+        except Exception as exc:
+            return json.dumps({"status": "error", "message": f"Invalid args_json: {exc}"}, indent=2)
+        res = svc.dispatch(tool=tool, args=parsed_args)
+        out = json.dumps(res, indent=2)
+        _log_tool(svc, f"dispatch:{tool}", out)
+        return out
+
+    core_tools = {
+        "apply_patches",
+        "discover_tools",
+        "dispatch",
+        "get_job_summary",
+        "hydrate_symbols",
+        "resolve_task_context",
+        "start_job",
+    }
+    if core_only:
+        server._tool_manager._tools = {
+            k: server._tool_manager._tools[k]
+            for k in sorted(core_tools)
+            if k in server._tool_manager._tools
+        }
+    else:
+        server._tool_manager._tools = {
+            k: server._tool_manager._tools[k]
+            for k in sorted(server._tool_manager._tools.keys())
+        }
 
     return server

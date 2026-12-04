@@ -310,3 +310,19 @@ class ClaudeCodePreToolUseAdapter:
         if not isinstance(payload, dict):
             raise ValueError("PreToolUse payload must be a JSON object.")
         return self.handle_pre_tool_use(payload)
+
+    def distill_command_output(
+        self,
+        raw_log: str,
+        exit_code: Optional[int] = None,
+        max_tokens: int = 400,
+    ) -> Dict[str, Any]:
+        """Distill verbose command/test output for PostToolUse hook responses."""
+        from tms.validation.output_parser import distill_log
+
+        return distill_log(
+            raw_log=raw_log,
+            exit_code=exit_code,
+            repo_root=self.repo_root,
+            max_tokens=max_tokens,
+        )

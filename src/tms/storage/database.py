@@ -350,6 +350,32 @@ class DatabaseManager:
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_learned_vocab_token ON learned_vocabulary(query_token);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_learned_vocab_source ON learned_vocabulary(source);")
 
+                # Incremental migration 8: session delta ledger & server-side loop guard (v2)
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS session_symbol_ledger (
+                        session_id TEXT NOT NULL,
+                        symbol_id TEXT NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        turn_sent INTEGER NOT NULL,
+                        last_content TEXT NOT NULL,
+                        PRIMARY KEY (session_id, symbol_id)
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS session_loop_guard (
+                        session_id TEXT NOT NULL,
+                        action_signature TEXT NOT NULL,
+                        error_hash TEXT,
+                        hit_count INTEGER DEFAULT 1,
+                        last_turn INTEGER NOT NULL,
+                        PRIMARY KEY (session_id, action_signature)
+                    );
+                    """
+                )
+
             # Verify WAL journal mode
             cur = conn.execute("PRAGMA journal_mode;")
             row = cur.fetchone()

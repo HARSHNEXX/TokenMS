@@ -240,7 +240,7 @@ def test_gateway_dynamic_graph_integration(dynamic_env):
     status = service.get_status()
     assert "dynamic_relationships" in status
     assert status["dynamic_relationships"]["active_relationships"] >= 1
-    assert status["tms_version"] == "1.0.1"
+    assert status["tms_version"] == "2.0.0"
 
     # Test reconciliation cleans up code drift
     recon = service.reconcile_knowledge()

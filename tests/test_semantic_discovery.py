@@ -244,7 +244,7 @@ def test_gateway_semantic_discovery_integration(discovery_env):
     status = service.get_status()
     assert "semantic_identities" in status
     assert status["semantic_identities"]["confirmed_identities"] >= 1
-    assert status["tms_version"] == "1.0.1"
+    assert status["tms_version"] == "2.0.0"
 
     recon = service.reconcile_knowledge()
     assert "semantic_identities_reconciled" in recon

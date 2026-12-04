@@ -4,9 +4,19 @@ Manages repository paths, storage locations, token budgeting, and default polici
 """
 
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 import os
+
+
+def compute_workspace_hash(workspace_root: Path | str) -> str:
+    """Compute a deterministic 16-char SHA256 hash for a normalized absolute workspace path."""
+    resolved = Path(workspace_root).resolve()
+    norm = resolved.as_posix()
+    if os.name == "nt":
+        norm = norm.lower()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
 DEFAULT_EXCLUSIONS: List[str] = [
@@ -94,9 +104,21 @@ class TMSConfig:
     helper_timeout_ms: int = 10000
     helper_max_retries: int = 1
     helper_max_tokens: int = 2000
+    use_global_workspace: bool = False
+    global_workspaces_root: Optional[Path] = None
 
     def __post_init__(self):
         self.repo_root = Path(self.repo_root).resolve()
+
+        env_global_ws = os.environ.get("TMS_GLOBAL_WORKSPACE")
+        if env_global_ws is not None:
+            self.use_global_workspace = env_global_ws.strip().lower() not in ("0", "false", "no", "off")
+
+        env_ws_root = os.environ.get("TMS_WORKSPACES_ROOT")
+        if env_ws_root and self.global_workspaces_root is None:
+            self.global_workspaces_root = Path(env_ws_root).expanduser().resolve()
+        elif self.global_workspaces_root is not None:
+            self.global_workspaces_root = Path(self.global_workspaces_root).expanduser().resolve()
 
         # Check environment variable overrides
         env_clamp = os.environ.get("TMS_ENABLE_CLAMPING") or os.environ.get("TMS_ENABLE_ADAPTIVE_CONFIDENCE_CLAMPING")
@@ -235,8 +257,19 @@ class TMSConfig:
                     pass
 
     @property
+    def workspace_hash(self) -> str:
+        return compute_workspace_hash(self.repo_root)
+
+    @property
     def tms_dir(self) -> Path:
+        if self.use_global_workspace:
+            base = self.global_workspaces_root or (Path.home() / ".tokenms" / "workspaces")
+            return base / self.workspace_hash
         return self.repo_root / self.tms_dirname
+
+    @property
+    def jobs_dir(self) -> Path:
+        return self.tms_dir / "jobs"
 
     @property
     def db_path(self) -> Path:
@@ -255,10 +288,11 @@ class TMSConfig:
         return self.tms_dir / "logs"
 
     def ensure_directories(self) -> None:
-        """Create the .tms structure if it does not exist."""
+        """Create the .tms or global workspace structure if it does not exist."""
         self.tms_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
 
     def is_path_in_scope(self, relative_path: str) -> bool:
         """Check if a relative path is excluded by default rules or artifact patterns."""

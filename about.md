@@ -1,6 +1,6 @@
 # TokenMS Architecture & System Specification
 
-> **Version:** 1.0.1  
+> **Version:** 2.0.0  
 > **Classification:** Local-First Code-Intelligence & Context Management System  
 > **Status:** Production Release  
 

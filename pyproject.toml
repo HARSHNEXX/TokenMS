@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tms"
-version = "1.0.1"
+version = "2.0.0"
 description = "TMS (Token Management System) - Local-First Code-Intelligence and Context Management Layer"
 readme = "README.md"
 requires-python = ">=3.11"

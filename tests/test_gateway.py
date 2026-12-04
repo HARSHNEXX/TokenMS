@@ -38,8 +38,8 @@ def add_numbers(a: int, b: int) -> int:
 def test_gateway_operations(gateway_service):
     # 1. get_status
     status = gateway_service.get_status()
-    assert status["tms_version"] == "1.0.1"
-    assert __version__ == "1.0.1"
+    assert status["tms_version"] == "2.0.0"
+    assert __version__ == "2.0.0"
     assert status["health"] == "healthy"
     assert status["journal_mode"].upper() == "WAL"
     assert status["counts"]["files"] >= 1
@@ -102,4 +102,67 @@ def test_mcp_server_tool_with_semantic_hints(gateway_service):
     res = json.loads(raw_res)
     assert res["task_query"] == "Calculate total"
     assert len(res["selected_entities"]) >= 1
+
+
+def test_v2_core_mcp_surface_alphabetical_and_toon_reduction(gateway_service):
+    from tms.gateway.toon_serializer import expand_toon_ref, to_toon
+
+    # 1. Core-only MCP server exposes exactly 7 deterministic alphabetical tools + instructions
+    core_server = create_mcp_server(gateway_service, core_only=True)
+    tool_names = list(core_server._tool_manager._tools.keys())
+    assert tool_names == sorted(tool_names)
+    assert tool_names == [
+        "apply_patches",
+        "discover_tools",
+        "dispatch",
+        "get_job_summary",
+        "hydrate_symbols",
+        "resolve_task_context",
+        "start_job",
+    ]
+    assert "hydrate_symbols" in (core_server.instructions or "")
+
+    # 2. TOON serializer cuts serialized payload tokens >=35% vs pretty-printed JSON and enforces 400-token cap
+    sample_records = [
+        {
+            "path": f"src/tms/module_{i}.py",
+            "sym": f"Handler_{i}.execute",
+            "lines": f"{10 + i}-{40 + i}",
+            "sig": f"def execute(self, req_id: str, idx: int = {i}) -> dict",
+        }
+        for i in range(18)
+    ]
+    toon_small = to_toon(sample_records[:6], fields=["path", "sym", "lines", "sig"], label="items", max_tokens=400)
+    json_small = json.dumps(sample_records[:6], indent=2)
+    json_small_tokens = (len(json_small) + 3) // 4
+    assert toon_small["token_estimate"] <= int(json_small_tokens * 0.65)
+
+    toon_capped = to_toon(sample_records, fields=["path", "sym", "lines", "sig"], label="items", max_tokens=400)
+    assert toon_capped["token_estimate"] <= 400
+    assert toon_capped["ref_id"] is not None
+    assert len(expand_toon_ref(toon_capped["ref_id"])) == 18
+
+    # 3. hydrate_symbols + discover_tools + dispatch + apply_patches work end-to-end
+    hyd = gateway_service.hydrate_symbols(["sym:math_utils.py:add_numbers"])
+    assert hyd["status"] == "ok"
+    assert hyd["count"] == 1
+    assert "def add_numbers" in hyd["items"][0]["content"]
+
+    hyd_cached = gateway_service.hydrate_symbols(["sym:math_utils.py:add_numbers"])
+    assert hyd_cached["cache_hit"] is True
+
+    disc = gateway_service.discover_tools("outline")
+    assert any(t["tool"] == "outline" for t in disc["tools"])
+    disp = gateway_service.dispatch("get_status", {})
+    assert disp["tms_version"] == "2.0.0"
+
+    patch_res = gateway_service.apply_patches([
+        {
+            "rel_path": "math_utils.py",
+            "symbol_name": "add_numbers",
+            "new_symbol_code": "def add_numbers(a: int, b: int) -> int:\n    return a + b + 0",
+        }
+    ])
+    assert patch_res["status"] == "applied"
+    assert patch_res["applied_count"] == 1
 

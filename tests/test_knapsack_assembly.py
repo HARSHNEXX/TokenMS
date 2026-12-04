@@ -623,3 +623,62 @@ def test_ambiguous_edges_pkg_scope_and_evidence_sync():
         )
         assert any("AMBIGUOUS_OWNERSHIP" in u and "packages/alpha and packages/beta" in u for u in ctx.uncertainties)
         assert len(ctx.source_evidence) == len(ctx.selected_entities)
+
+
+def test_prefix_stable_zone_a_and_turn_1_bootstrap():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = TMSConfig(repo_root=root)
+        db_mgr = DatabaseManager(cfg)
+        db_mgr.initialize_schema()
+        budget_mgr = TokenBudgetManager()
+        assembler = ContextAssembler(db_mgr, budget_mgr)
+
+        (root / "src").mkdir()
+        (root / "src" / "a_mod.py").write_text("def a_fn():\n    return 1\n", encoding="utf-8")
+        (root / "src" / "z_mod.py").write_text("def z_fn():\n    return 2\n", encoding="utf-8")
+
+        conn = db_mgr.get_connection()
+        try:
+            conn.execute("INSERT INTO files (path, sha256_hash, size_bytes, language) VALUES ('src/z_mod.py', 'hz', 25, 'python')")
+            conn.execute("INSERT INTO files (path, sha256_hash, size_bytes, language) VALUES ('src/a_mod.py', 'ha', 25, 'python')")
+            conn.execute(
+                "INSERT INTO symbols (id, file_path, name, kind, signature, start_line, end_line, ast_fingerprint, text_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("sym:src/z_mod.py:z_fn", "src/z_mod.py", "z_fn", "function", "def z_fn()", 1, 2, "fpz", "hz"),
+            )
+            conn.execute(
+                "INSERT INTO symbols (id, file_path, name, kind, signature, start_line, end_line, ast_fingerprint, text_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("sym:src/a_mod.py:a_fn", "src/a_mod.py", "a_fn", "function", "def a_fn()", 1, 2, "fpa", "ha"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        budget = budget_mgr.allocate_budget(2000, TaskIntent.BUG_FIX)
+        ctx1 = assembler.assemble_context(
+            task_query="Inspect a_fn",
+            intent=TaskIntent.BUG_FIX,
+            fused_candidates=[{"entity_id": "sym:src/a_mod.py:a_fn", "rrf_score": 0.08}],
+            budget=budget,
+            compact=False,
+            session_id="sess-kv-1",
+        )
+        ctx2 = assembler.assemble_context(
+            task_query="Inspect z_fn",
+            intent=TaskIntent.BUG_FIX,
+            fused_candidates=[{"entity_id": "sym:src/z_mod.py:z_fn", "rrf_score": 0.08}],
+            budget=budget,
+            compact=False,
+            session_id="sess-kv-1",
+        )
+
+        # Zone A must be byte-for-byte identical across turns on unchanged files
+        assert ctx1.zone_a_prefix == ctx2.zone_a_prefix
+        assert ctx1.zone_a_prefix.index("src/a_mod.py") < ctx1.zone_a_prefix.index("src/z_mod.py")
+        # Turn 1 embeds the ~120-token playbook; Turn 2 omits duplicate bootstrap_playbook field while keeping Zone A prefix identical
+        assert ctx1.bootstrap_playbook is not None
+        assert "hydrate_symbols" in ctx1.bootstrap_playbook
+        assert "trace_symbol" in ctx1.bootstrap_playbook
+        assert "start_job" in ctx1.bootstrap_playbook
+        assert ctx2.bootstrap_playbook is None
+        assert ctx1.zone_b_suffix != ctx2.zone_b_suffix

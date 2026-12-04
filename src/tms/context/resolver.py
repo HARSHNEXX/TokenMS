@@ -302,6 +302,7 @@ class TaskContextResolver:
             compact=effective_compact,
             unsaved_buffers=unsaved_buffers,
             target_layers=target_layers,
+            session_id=session_id,
         )
         context.allocated_budget = budget.total_budget
         context.stop_reason = stop_reason
