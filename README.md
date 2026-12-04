@@ -10,8 +10,11 @@
 [![Tests: Passing](https://img.shields.io/badge/Tests-186%20Passing-brightgreen.svg)]()
 [![Contributions Welcome](https://img.shields.io/badge/Contributions-Welcome-brightgreen.svg)](CONTRIBUTING.md)
 ![GitHub forks](https://img.shields.io/github/forks/HARSHNEXX/TokenMS?style=social)
+[![M8ven Score](https://m8ven.ai/badge/mcp/harshnexx-tokenms-p97je7)](https://m8ven.ai/mcp/harshnexx-tokenms-p97je7?s=readme)
 
-[About this project](./about.md) | [Contributing](./CONTRIBUTING.md) | [Security](./SECURITY.md)
+[About this project](./about.md) | [Contributing](./CONTRIBUTING.md) | [Security](./SECURITY.md) | [M8ven Live Verification](https://m8ven.ai/mcp/harshnexx-tokenms-p97je7?s=readme)
+
+> **Independent Verification:** This MCP server is independently inspected and **⚡ Live Monitored** by [M8ven](https://m8ven.ai/mcp/harshnexx-tokenms-p97je7?s=readme), which automatically re-verifies the repository on every code change.
 
 ---
 
